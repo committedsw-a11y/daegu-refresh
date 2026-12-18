@@ -1899,23 +1899,24 @@
   <!-- ===================================================================== -->
   <!-- JavaScript 로직                                                        -->
   <!-- ===================================================================== -->
-  <script>
+   <script>
     /**
      * =====================================================================
-     * 1. 상수 및 초기 데이터 설정
+     * 1. 상수 및 Google Apps Script 실서버 연동 설정
      * =====================================================================
      */
-    const STORAGE_KEY = 'refresh_2027_daegu_applicants_v2';
-    const QNA_STORAGE_KEY = 'refresh_2027_daegu_qna_v2';
-    const ADMIN_PASSCODE = '0223';
+    // Apps Script [배포 → 배포 관리]의 현재 활성 /exec URL과 일치하는지 반드시 확인하세요.
+    const GAS_ENDPOINT_URL = 'https://script.google.com/macros/s/AKfycbxlBUDBirylcJtwut3-wX4LpxsKJCvNgUVFs_Kwhp9AG74hzqLcyEtV7W5v9Gee4KN-ig/exec';
+
+    // 수정 전 localStorage에만 저장된 이전 신청 내용을 불러오기 위한 읽기 전용 키
+    const LEGACY_STORAGE_KEY = 'refresh_2027_daegu_applicants_v2';
 
     /**
-     * 실제 제작된 .hwp 동의서 파일 경로 또는 구글 드라이브 직접 다운로드 URL을 입력하면
-     * 다운로드 버튼 클릭 시 해당 .hwp 파일을 바로 내려받습니다.
-     * 비어 있을 경우 순수 JS로 한컴오피스 한글/MS워드 호환 .docx 파일을 자동 생성해 내려받습니다.
+     * 실제 제작된 .hwp 동의서 파일 경로 또는 직접 다운로드 URL.
+     * 저장소에 ./consent_2027.hwp 파일이 없다면 '' 로 비워 두면 내장 .docx 자동 생성이 동작합니다.
      */
-const CONSENT_HWP_URL = './consent_2027.hwp';
-const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
+    const CONSENT_HWP_URL = './consent_2027.hwp';
+    const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
 
     const FACILITY_TYPES = [
       '장애인복지관',
@@ -1927,18 +1928,13 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       '기타 사회복지시설',
     ];
 
-    /**
-     * 실제 운영 시 Google Apps Script 웹앱 배포 URL을 입력하면
-     * 제출과 동시에 구글 스프레드시트 저장 및 구글 드라이브 파일 업로드가 연동됩니다.
-     */
-    const GAS_ENDPOINT_URL = '';
-
-    const DEFAULT_SAMPLE_APPLICANTS = [];
-
-    const DEFAULT_SAMPLE_QNA = [];
-
+    // 메모리 상태 변수 (모든 실제 데이터는 구글 시트/드라이브 서버 응답 기준)
     let currentView = 'poster';
     let isAdminUnlocked = false;
+    let adminPasscode = '';
+    let adminApplicants = [];
+    let qnaPostsCache = [];
+    let selectedConsentFile = null;
     let selectedConsentFileMeta = null;
     let latestSubmittedApp = null;
     let currentDetailAppId = null;
@@ -1947,8 +1943,83 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     let isQnaWriteOpen = false;
     let pendingUnlockQnaId = null;
     let currentOpenQnaId = null;
+    let currentQnaDetail = null;
+    let currentQnaPassword = '';
     let isAdminConfirmingQnaDelete = false;
     let isUserQnaDeleteOpen = false;
+
+    /**
+     * Google Apps Script 공통 POST 호출 헬퍼
+     * - CORS 사전검사(OPTIONS) 차단을 피하기 위해 text/plain;charset=utf-8 사용
+     * - mode: 'no-cors' 미사용 → 서버 응답 JSON(ok, 접수번호, 오류 메시지)을 정확히 확인
+     */
+    async function callGasApi(action, extra = {}) {
+      if (!GAS_ENDPOINT_URL || GAS_ENDPOINT_URL.indexOf('https://script.google.com/macros/s/') !== 0) {
+        throw new Error('서버 주소(GAS_ENDPOINT_URL)가 올바르게 설정되지 않았습니다.');
+      }
+      const res = await fetch(GAS_ENDPOINT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action, ...extra }),
+      });
+      if (!res.ok) {
+        throw new Error(`서버 통신 오류 (HTTP ${res.status})`);
+      }
+      const rawText = await res.text();
+      let json;
+      try {
+        json = JSON.parse(rawText);
+      } catch (err) {
+        throw new Error('서버 응답을 해석할 수 없습니다. Apps Script 배포 권한(모든 사용자)과 /exec URL을 확인해 주세요.');
+      }
+      if (!json || !json.ok) {
+        throw new Error((json && json.error) || '서버 처리 중 오류가 발생했습니다.');
+      }
+      return json;
+    }
+
+    function guessMimeType(fileName) {
+      const ext = (String(fileName || '').split('.').pop() || '').toLowerCase();
+      if (ext === 'pdf') return 'application/pdf';
+      if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+      if (ext === 'png') return 'image/png';
+      return 'application/octet-stream';
+    }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const idx = result.indexOf(',');
+          resolve(idx >= 0 ? result.slice(idx + 1) : result);
+        };
+        reader.onerror = () => reject(new Error('첨부파일을 읽는 중 오류가 발생했습니다.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function safeHttpUrl(url) {
+      const s = String(url || '').trim();
+      return /^https?:\/\//i.test(s) ? s : '';
+    }
+
+    function setButtonLoading(btn, isLoading, loadingText) {
+      if (!btn) return;
+      if (isLoading) {
+        if (!btn.dataset.originalHtml) btn.dataset.originalHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.classList.add('opacity-70', 'cursor-not-allowed');
+        btn.textContent = loadingText || '처리 중...';
+      } else {
+        btn.disabled = false;
+        btn.classList.remove('opacity-70', 'cursor-not-allowed');
+        if (btn.dataset.originalHtml) {
+          btn.innerHTML = btn.dataset.originalHtml;
+          safeCreateIcons();
+        }
+      }
+    }
 
     /**
      * =====================================================================
@@ -2034,10 +2105,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       const link = document.getElementById('consent-fallback-link');
       const label = document.getElementById('consent-fallback-filename');
       if (!area || !link) return;
-
-      if (activeConsentFallbackUrl) {
-        URL.revokeObjectURL(activeConsentFallbackUrl);
-      }
+      if (activeConsentFallbackUrl) URL.revokeObjectURL(activeConsentFallbackUrl);
       activeConsentFallbackUrl = URL.createObjectURL(blob);
       link.href = activeConsentFallbackUrl;
       link.download = filename;
@@ -2048,7 +2116,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
 
     function triggerBlobDownload(blob, filename) {
       updateConsentFallbackLink(blob, filename);
-
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -2057,14 +2124,9 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-
-      // 크롬·엣지·사파리 다운로드 취소 방지를 위해 충분히 지연 후 해제
-      setTimeout(() => {
-        URL.revokeObjectURL(url);
-      }, 10000);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
     }
 
-    // XML 이스케이프 유틸리티 (OOXML DOCX 생성용)
     function escapeXml(str) {
       return String(str ?? '')
         .replace(/&/g, '&amp;')
@@ -2074,14 +2136,11 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         .replace(/'/g, '&apos;');
     }
 
-    // 순수 JS CRC32 계산기
     const CRC32_TABLE = (() => {
       const table = new Uint32Array(256);
       for (let i = 0; i < 256; i++) {
         let c = i;
-        for (let k = 0; k < 8; k++) {
-          c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-        }
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
         table[i] = c >>> 0;
       }
       return table;
@@ -2095,7 +2154,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       return (crc ^ 0xffffffff) >>> 0;
     }
 
-    // 순수 JS ZIP STORE (무압축 정식 ZIP) 아카이브 빌더
     function buildZipStoreUint8Array(files) {
       const encoder = new TextEncoder();
       const localParts = [];
@@ -2108,30 +2166,29 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         const crc = computeCrc32(contentBytes);
         const size = contentBytes.length;
 
-        const localHeader = new Uint8Array(30 + nameBytes.length);
-        const lv = new DataView(localHeader.buffer);
-        lv.setUint32(0, 0x04034b50, true); // Local file header signature
-        lv.setUint16(4, 20, true);         // Version needed
-        lv.setUint16(6, 0x0800, true);     // UTF-8 flag
-        lv.setUint16(8, 0, true);          // Compression: STORE
-        lv.setUint16(10, 0, true);         // Mod time
-        lv.setUint16(12, 0x5421, true);    // Mod date
+        const lh = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true);
+        lv.setUint16(8, 0, true);
+        lv.setUint16(10, 0, true);
+        lv.setUint16(12, 0x5421, true);
         lv.setUint32(14, crc, true);
         lv.setUint32(18, size, true);
         lv.setUint32(22, size, true);
         lv.setUint16(26, nameBytes.length, true);
         lv.setUint16(28, 0, true);
-        localHeader.set(nameBytes, 30);
+        lh.set(nameBytes, 30);
+        localParts.push(lh, contentBytes);
 
-        localParts.push(localHeader, contentBytes);
-
-        const centralHeader = new Uint8Array(46 + nameBytes.length);
-        const cv = new DataView(centralHeader.buffer);
-        cv.setUint32(0, 0x02014b50, true); // Central directory signature
-        cv.setUint16(4, 20, true);         // Version made by
-        cv.setUint16(6, 20, true);         // Version needed
-        cv.setUint16(8, 0x0800, true);     // UTF-8 flag
-        cv.setUint16(10, 0, true);         // Compression: STORE
+        const ch = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(ch.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint16(10, 0, true);
         cv.setUint16(12, 0, true);
         cv.setUint16(14, 0x5421, true);
         cv.setUint32(16, crc, true);
@@ -2144,10 +2201,9 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         cv.setUint16(36, 0, true);
         cv.setUint32(38, 0, true);
         cv.setUint32(42, offset, true);
-        centralHeader.set(nameBytes, 46);
-
-        centralParts.push(centralHeader);
-        offset += localHeader.length + contentBytes.length;
+        ch.set(nameBytes, 46);
+        centralParts.push(ch);
+        offset += lh.length + contentBytes.length;
       });
 
       const centralSize = centralParts.reduce((acc, part) => acc + part.length, 0);
@@ -2162,8 +2218,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       ev.setUint32(16, offset, true);
       ev.setUint16(20, 0, true);
 
-      const totalLength = offset + centralSize + eocd.length;
-      const out = new Uint8Array(totalLength);
+      const out = new Uint8Array(offset + centralSize + eocd.length);
       let pos = 0;
       localParts.forEach((p) => { out.set(p, pos); pos += p.length; });
       centralParts.forEach((p) => { out.set(p, pos); pos += p.length; });
@@ -2172,7 +2227,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     }
 
     function downloadConsentDocx() {
-      // 실제 .hwp 파일 URL이 설정되어 있으면 즉시 .hwp 다운로드 실행
       if (CONSENT_HWP_URL) {
         const a = document.createElement('a');
         a.href = CONSENT_HWP_URL;
@@ -2189,163 +2243,40 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       try {
         syncConsentDocument();
         const data = getConsentFormData();
-
-        // A4 본문 폭(약 9360 dxa) 기준 18% / 38% / 14% / 30% 열 비율
-        const w1 = 1685; // 18%
-        const w2 = 3557; // 38%
-        const w3 = 1310; // 14%
-        const w4 = 2808; // 30%
-        const wMerged = w2 + w3 + w4; // 7675 (우측 3칸 병합)
-
+        const w1 = 1685, w2 = 3557, w3 = 1310, w4 = 2808, wMerged = w2 + w3 + w4;
         const rPr = (sizeHalfPt, bold = false, color = '111827') =>
           `<w:rPr><w:rFonts w:ascii="맑은 고딕" w:hAnsi="맑은 고딕" w:eastAsia="맑은 고딕" w:cs="맑은 고딕"/>${bold ? '<w:b/>' : ''}<w:color w:val="${color}"/><w:sz w:val="${sizeHalfPt}"/><w:szCs w:val="${sizeHalfPt}"/></w:rPr>`;
-
-        const makeCell = (text, width, { isHeader = false, span = 1, align = 'left', color = '111827' } = {}) => `
-          <w:tc>
-            <w:tcPr>
-              <w:tcW w:w="${width}" w:type="dxa"/>
-              ${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}
-              ${isHeader ? '<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>' : ''}
-              <w:vAlign w:val="center"/>
-              <w:tcMar>
-                <w:top w:w="110" w:type="dxa"/>
-                <w:bottom w:w="110" w:type="dxa"/>
-                <w:left w:w="140" w:type="dxa"/>
-                <w:right w:w="140" w:type="dxa"/>
-              </w:tcMar>
-            </w:tcPr>
-            <w:p>
-              <w:pPr><w:jc w:val="${align}"/><w:spacing w:before="0" w:after="0" w:line="260" w:lineRule="auto"/></w:pPr>
-              <w:r>${rPr(20, isHeader, color)}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>
-            </w:p>
-          </w:tc>`;
+        const makeCell = (text, width, { isHeader = false, span = 1, align = 'left', color = '111827' } = {}) =>
+          `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}${isHeader ? '<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>' : ''}<w:vAlign w:val="center"/><w:tcMar><w:top w:w="110" w:type="dxa"/><w:bottom w:w="110" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tcMar></w:tcPr><w:p><w:pPr><w:jc w:val="${align}"/><w:spacing w:before="0" w:after="0" w:line="260" w:lineRule="auto"/></w:pPr><w:r>${rPr(20, isHeader, color)}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p></w:tc>`;
 
         const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>
-    <w:p>
-      <w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="60"/></w:pPr>
-      <w:r>${rPr(18, false, '64748B')}<w:t>2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr>
-        <w:jc w:val="center"/>
-        <w:pBdr><w:bottom w:val="single" w:sz="12" w:space="8" w:color="0F172A"/></w:pBdr>
-        <w:spacing w:before="0" w:after="260"/>
-      </w:pPr>
-      <w:r>${rPr(34, true, '0F172A')}<w:t>기관장 사업 참여 및 시스템 전환 동의서</w:t></w:r>
-    </w:p>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="60"/></w:pPr><w:r>${rPr(18, false, '64748B')}<w:t>2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="center"/><w:pBdr><w:bottom w:val="single" w:sz="12" w:space="8" w:color="0F172A"/></w:pBdr><w:spacing w:before="0" w:after="260"/></w:pPr><w:r>${rPr(34, true, '0F172A')}<w:t>기관장 사업 참여 및 시스템 전환 동의서</w:t></w:r></w:p>
+<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="64748B"/><w:left w:val="single" w:sz="6" w:space="0" w:color="64748B"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/><w:right w:val="single" w:sz="6" w:space="0" w:color="64748B"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="${w1}"/><w:gridCol w:w="${w2}"/><w:gridCol w:w="${w3}"/><w:gridCol w:w="${w4}"/></w:tblGrid>
+<w:tr>${makeCell('기 관 명', w1, { isHeader: true, align: 'center' })}${makeCell(data.orgDisplay, wMerged, { span: 3, color: data.hasOrg ? '111827' : '94A3B8' })}</w:tr>
+<w:tr>${makeCell('소 재 지', w1, { isHeader: true, align: 'center' })}${makeCell(data.addrDisplay, wMerged, { span: 3, color: data.hasAddr ? '111827' : '94A3B8' })}</w:tr>
+<w:tr>${makeCell('참여 실무자', w1, { isHeader: true, align: 'center' })}${makeCell(data.workerDisplay, w2, { color: data.hasWorker ? '111827' : '94A3B8' })}${makeCell('연 락 처', w3, { isHeader: true, align: 'center' })}${makeCell(data.phoneDisplay, w4, { color: data.hasPhone ? '111827' : '94A3B8' })}</w:tr></w:tbl>
+<w:p><w:pPr><w:spacing w:before="280" w:after="160" w:line="320" w:lineRule="auto"/></w:pPr><w:r>${rPr(21, false)}<w:t xml:space="preserve">본 기관은 대구광역시달구벌종합복지관이 주관하는 </w:t></w:r><w:r>${rPr(21, true)}<w:t>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</w:t></w:r><w:r>${rPr(21, false)}<w:t xml:space="preserve">에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</w:t></w:r></w:p>
+<w:p><w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="120" w:line="310" w:lineRule="auto"/></w:pPr><w:r>${rPr(20, true)}<w:t>1. 참여 실무자 교육 참석 보장: </w:t></w:r><w:r>${rPr(20, false)}<w:t>집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 연수·출장을 적극 보장합니다.</w:t></w:r></w:p>
+<w:p><w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="120" w:line="310" w:lineRule="auto"/></w:pPr><w:r>${rPr(20, true)}<w:t>2. 기관 내 스마트워크 시스템 전환 협조: </w:t></w:r><w:r>${rPr(20, false)}<w:t>구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</w:t></w:r></w:p>
+<w:p><w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="320" w:line="310" w:lineRule="auto"/></w:pPr><w:r>${rPr(20, true)}<w:t>3. 성과 평가 및 지역사회 확산 협조: </w:t></w:r><w:r>${rPr(20, false)}<w:t>사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="140" w:after="300"/></w:pPr><w:r>${rPr(22, true)}<w:t xml:space="preserve">2026년      월      일</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="120"/></w:pPr><w:r>${rPr(22, false)}<w:t xml:space="preserve">${escapeXml(data.signOrgDisplay)}</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="360"/></w:pPr><w:r>${rPr(22, true)}<w:t xml:space="preserve">기 관 장 : _____________________  (직인)</w:t></w:r></w:p>
+<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="6" w:space="10" w:color="CBD5E1"/></w:pBdr><w:spacing w:before="100" w:after="0"/></w:pPr><w:r>${rPr(26, true, '0F172A')}<w:t>대구광역시달구벌종합복지관장 귀하</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>
+</w:body></w:document>`;
 
-    <w:tbl>
-      <w:tblPr>
-        <w:tblW w:w="9360" w:type="dxa"/>
-        <w:tblLayout w:type="fixed"/>
-        <w:tblBorders>
-          <w:top w:val="single" w:sz="6" w:space="0" w:color="64748B"/>
-          <w:left w:val="single" w:sz="6" w:space="0" w:color="64748B"/>
-          <w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/>
-          <w:right w:val="single" w:sz="6" w:space="0" w:color="64748B"/>
-          <w:insideH w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
-          <w:insideV w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
-        </w:tblBorders>
-      </w:tblPr>
-      <w:tblGrid>
-        <w:gridCol w:w="${w1}"/>
-        <w:gridCol w:w="${w2}"/>
-        <w:gridCol w:w="${w3}"/>
-        <w:gridCol w:w="${w4}"/>
-      </w:tblGrid>
-      <w:tr>
-        ${makeCell('기 관 명', w1, { isHeader: true, align: 'center' })}
-        ${makeCell(data.orgDisplay, wMerged, { span: 3, color: data.hasOrg ? '111827' : '94A3B8' })}
-      </w:tr>
-      <w:tr>
-        ${makeCell('소 재 지', w1, { isHeader: true, align: 'center' })}
-        ${makeCell(data.addrDisplay, wMerged, { span: 3, color: data.hasAddr ? '111827' : '94A3B8' })}
-      </w:tr>
-      <w:tr>
-        ${makeCell('참여 실무자', w1, { isHeader: true, align: 'center' })}
-        ${makeCell(data.workerDisplay, w2, { color: data.hasWorker ? '111827' : '94A3B8' })}
-        ${makeCell('연 락 처', w3, { isHeader: true, align: 'center' })}
-        ${makeCell(data.phoneDisplay, w4, { color: data.hasPhone ? '111827' : '94A3B8' })}
-      </w:tr>
-    </w:tbl>
-
-    <w:p>
-      <w:pPr><w:spacing w:before="280" w:after="160" w:line="320" w:lineRule="auto"/></w:pPr>
-      <w:r>${rPr(21, false)}<w:t xml:space="preserve">본 기관은 대구광역시달구벌종합복지관이 주관하는 </w:t></w:r>
-      <w:r>${rPr(21, true)}<w:t>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</w:t></w:r>
-      <w:r>${rPr(21, false)}<w:t xml:space="preserve">에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</w:t></w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="120" w:line="310" w:lineRule="auto"/></w:pPr>
-      <w:r>${rPr(20, true)}<w:t>1. 참여 실무자 교육 참석 보장: </w:t></w:r>
-      <w:r>${rPr(20, false)}<w:t>집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 출장·공가를 적극 보장합니다.</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="120" w:line="310" w:lineRule="auto"/></w:pPr>
-      <w:r>${rPr(20, true)}<w:t>2. 기관 내 스마트워크 시스템 전환 협조: </w:t></w:r>
-      <w:r>${rPr(20, false)}<w:t>구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr><w:ind w:left="260" w:hanging="260"/><w:spacing w:before="60" w:after="320" w:line="310" w:lineRule="auto"/></w:pPr>
-      <w:r>${rPr(20, true)}<w:t>3. 성과 평가 및 지역사회 확산 협조: </w:t></w:r>
-      <w:r>${rPr(20, false)}<w:t>사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</w:t></w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr><w:jc w:val="center"/><w:spacing w:before="140" w:after="300"/></w:pPr>
-      <w:r>${rPr(22, true)}<w:t xml:space="preserve">2026년      월      일</w:t></w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="120"/></w:pPr>
-      <w:r>${rPr(22, false)}<w:t xml:space="preserve">${escapeXml(data.signOrgDisplay)}</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="360"/></w:pPr>
-      <w:r>${rPr(22, true)}<w:t xml:space="preserve">기 관 장 : _____________________  (직인)</w:t></w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr>
-        <w:pBdr><w:top w:val="single" w:sz="6" w:space="10" w:color="CBD5E1"/></w:pBdr>
-        <w:spacing w:before="100" w:after="0"/>
-      </w:pPr>
-      <w:r>${rPr(26, true, '0F172A')}<w:t>대구광역시달구벌종합복지관장 귀하</w:t></w:r>
-    </w:p>
-
-    <w:sectPr>
-      <w:pgSz w:w="11906" w:h="16838"/>
-      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/>
-    </w:sectPr>
-  </w:body>
-</w:document>`;
-
-        const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>`;
-
-        const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>`;
-
+        const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`;
+        const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
         const zipBytes = buildZipStoreUint8Array([
           { name: '[Content_Types].xml', content: contentTypesXml },
           { name: '_rels/.rels', content: rootRelsXml },
           { name: 'word/document.xml', content: documentXml },
         ]);
-
-        const blob = new Blob([zipBytes], {
-          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        });
-        const filename = '2027_새로고침_기관장_참여동의서(한글호환).docx';
-        triggerBlobDownload(blob, filename);
+        const blob = new Blob([zipBytes], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+        triggerBlobDownload(blob, '2027_새로고침_기관장_참여동의서(한글호환).docx');
         showToast('한글(HWP)·워드 호환 동의서(.docx) 다운로드를 시작했습니다.', 'success');
       } catch (err) {
         console.error('DOCX 생성 오류:', err);
@@ -2357,69 +2288,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       try {
         syncConsentDocument();
         const data = getConsentFormData();
-        const docHtml = `\uFEFF<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-<meta charset="UTF-8" />
-<title>기관장 사업 참여 및 시스템 전환 동의서</title>
-<style>
-  @page { size: A4 portrait; margin: 16mm 15mm; }
-  body { font-family: 'Malgun Gothic', '맑은 고딕', sans-serif; color: #111827; line-height: 1.65; }
-  .header { text-align: center; border-bottom: 2px solid #0F172A; padding-bottom: 12px; margin-bottom: 20px; }
-  .sub { font-size: 10pt; color: #64748B; margin: 0 0 4px 0; }
-  .title { font-size: 17pt; font-weight: bold; margin: 0; color: #0F172A; }
-  table { width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 20px; font-size: 10.5pt; }
-  th, td { border: 1px solid #64748B; padding: 8px 10px; }
-  th { background: #F1F5F9; text-align: center; font-weight: bold; }
-  p, li { font-size: 10.5pt; }
-  ol { padding-left: 20px; margin-bottom: 28px; }
-  li { margin-bottom: 8px; }
-  .date { text-align: center; font-weight: bold; margin: 24px 0; font-size: 11pt; }
-  .sign { text-align: right; margin-bottom: 28px; font-size: 11pt; }
-  .footer { border-top: 1px solid #CBD5E1; padding-top: 14px; font-size: 13pt; font-weight: bold; }
-</style>
-</head>
-<body>
-  <div class="header">
-    <p class="sub">2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</p>
-    <p class="title">기관장 사업 참여 및 시스템 전환 동의서</p>
-  </div>
-  <table>
-    <colgroup>
-      <col style="width:18%" />
-      <col style="width:38%" />
-      <col style="width:14%" />
-      <col style="width:30%" />
-    </colgroup>
-    <tr>
-      <th>기 관 명</th>
-      <td colspan="3">${escapeHtml(data.orgDisplay)}</td>
-    </tr>
-    <tr>
-      <th>소 재 지</th>
-      <td colspan="3">${escapeHtml(data.addrDisplay)}</td>
-    </tr>
-    <tr>
-      <th>참여 실무자</th>
-      <td>${escapeHtml(data.workerDisplay)}</td>
-      <th>연 락 처</th>
-      <td>${escapeHtml(data.phoneDisplay)}</td>
-    </tr>
-  </table>
-  <p>본 기관은 대구광역시달구벌종합복지관이 주관하는 <strong>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</strong>에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</p>
-  <ol>
-    <li><strong>참여 실무자 교육 참석 보장:</strong> 집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 출장·공가를 적극 보장합니다.</li>
-    <li><strong>기관 내 스마트워크 시스템 전환 협조:</strong> 구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</li>
-    <li><strong>성과 평가 및 지역사회 확산 협조:</strong> 사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</li>
-  </ol>
-  <div class="date">2026년 &nbsp;&nbsp;&nbsp;&nbsp; 월 &nbsp;&nbsp;&nbsp;&nbsp; 일</div>
-  <div class="sign">
-    <p>${escapeHtml(data.signOrgDisplay)}</p>
-    <p><strong>기 관 장 : _____________________ &nbsp;(직인)</strong></p>
-  </div>
-  <div class="footer">대구광역시달구벌종합복지관장 귀하</div>
-</body>
-</html>`;
-
+        const docHtml = `\uFEFF<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="UTF-8" /><title>기관장 사업 참여 및 시스템 전환 동의서</title><style>@page{size:A4 portrait;margin:16mm 15mm;}body{font-family:'Malgun Gothic','맑은 고딕',sans-serif;color:#111827;line-height:1.65;}.header{text-align:center;border-bottom:2px solid #0F172A;padding-bottom:12px;margin-bottom:20px;}.sub{font-size:10pt;color:#64748B;margin:0 0 4px 0;}.title{font-size:17pt;font-weight:bold;margin:0;color:#0F172A;}table{width:100%;border-collapse:collapse;table-layout:fixed;margin-bottom:20px;font-size:10.5pt;}th,td{border:1px solid #64748B;padding:8px 10px;}th{background:#F1F5F9;text-align:center;font-weight:bold;}p,li{font-size:10.5pt;}ol{padding-left:20px;margin-bottom:28px;}li{margin-bottom:8px;}.date{text-align:center;font-weight:bold;margin:24px 0;font-size:11pt;}.sign{text-align:right;margin-bottom:28px;font-size:11pt;}.footer{border-top:1px solid #CBD5E1;padding-top:14px;font-size:13pt;font-weight:bold;}</style></head><body><div class="header"><p class="sub">2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</p><p class="title">기관장 사업 참여 및 시스템 전환 동의서</p></div><table><colgroup><col style="width:18%"/><col style="width:38%"/><col style="width:14%"/><col style="width:30%"/></colgroup><tr><th>기 관 명</th><td colspan="3">${escapeHtml(data.orgDisplay)}</td></tr><tr><th>소 재 지</th><td colspan="3">${escapeHtml(data.addrDisplay)}</td></tr><tr><th>참여 실무자</th><td>${escapeHtml(data.workerDisplay)}</td><th>연 락 처</th><td>${escapeHtml(data.phoneDisplay)}</td></tr></table><p>본 기관은 대구광역시달구벌종합복지관이 주관하는 <strong>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</strong>에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</p><ol><li><strong>참여 실무자 교육 참석 보장:</strong> 집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 연수·출장을 적극 보장합니다.</li><li><strong>기관 내 스마트워크 시스템 전환 협조:</strong> 구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</li><li><strong>성과 평가 및 지역사회 확산 협조:</strong> 사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</li></ol><div class="date">2026년 &nbsp;&nbsp;&nbsp;&nbsp; 월 &nbsp;&nbsp;&nbsp;&nbsp; 일</div><div class="sign"><p>${escapeHtml(data.signOrgDisplay)}</p><p><strong>기 관 장 : _____________________ &nbsp;(직인)</strong></p></div><div class="footer">대구광역시달구벌종합복지관장 귀하</div></body></html>`;
         const blob = new Blob([docHtml], { type: 'application/msword;charset=utf-8' });
         triggerBlobDownload(blob, '2027_새로고침_기관장_참여동의서.doc');
         showToast('구버전 한글/워드용 동의서(.doc) 다운로드를 시작했습니다.', 'success');
@@ -2432,114 +2301,20 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     function printConsentForm() {
       syncConsentDocument();
       const data = getConsentFormData();
-
-      // 구글 사이트/iframe 인쇄 잘림 방지를 위해 먼저 A4 전용 새 창 인쇄 시도
       const printWin = window.open('', '_blank', 'width=900,height=1100');
       if (printWin) {
         printWin.document.open();
-        printWin.document.write(`<!DOCTYPE html>
-<html lang="ko">
-<head>
-  <meta charset="UTF-8" />
-  <title>2027 새로고침 기관장 사업 참여 및 시스템 전환 동의서</title>
-  <style>
-    @page { size: A4 portrait; margin: 14mm 15mm; }
-    * { box-sizing: border-box; }
-    body {
-      font-family: 'Malgun Gothic', '맑은 고딕', 'Noto Sans KR', sans-serif;
-      color: #0F172A;
-      margin: 0;
-      padding: 12mm 10mm;
-      line-height: 1.65;
-      word-break: keep-all;
-    }
-    .doc-wrap { max-width: 720px; margin: 0 auto; }
-    .header { text-align: center; border-bottom: 2px solid #0F172A; padding-bottom: 14px; margin-bottom: 22px; }
-    .sub { font-size: 12px; color: #64748B; margin: 0 0 4px 0; }
-    .title { font-size: 22px; font-weight: 800; margin: 0; letter-spacing: -0.02em; }
-    table { width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 22px; font-size: 13.5px; }
-    th, td { border: 1px solid #64748B; padding: 9px 11px; }
-    th { background: #F8FAFC; text-align: center; font-weight: 700; white-space: nowrap; }
-    .muted { color: #94A3B8; }
-    p, li { font-size: 13.5px; }
-    ol { padding-left: 20px; margin: 14px 0 30px 0; }
-    li { margin-bottom: 10px; }
-    .date { text-align: center; font-weight: 700; margin: 28px 0; font-size: 14px; }
-    .sign { text-align: right; margin-bottom: 34px; padding-right: 8px; font-size: 14px; }
-    .sign p { margin: 6px 0; }
-    .footer { border-top: 1px solid #CBD5E1; padding-top: 16px; font-size: 16px; font-weight: 800; }
-    @media print {
-      body { padding: 0; }
-    }
-  </style>
-</head>
-<body>
-  <div class="doc-wrap">
-    <div class="header">
-      <p class="sub">2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</p>
-      <h1 class="title">기관장 사업 참여 및 시스템 전환 동의서</h1>
-    </div>
-    <table>
-      <colgroup>
-        <col style="width:18%" />
-        <col style="width:38%" />
-        <col style="width:14%" />
-        <col style="width:30%" />
-      </colgroup>
-      <tbody>
-        <tr>
-          <th>기 관 명</th>
-          <td colspan="3" class="${data.hasOrg ? '' : 'muted'}">${escapeHtml(data.orgDisplay)}</td>
-        </tr>
-        <tr>
-          <th>소 재 지</th>
-          <td colspan="3" class="${data.hasAddr ? '' : 'muted'}">${escapeHtml(data.addrDisplay)}</td>
-        </tr>
-        <tr>
-          <th>참여 실무자</th>
-          <td class="${data.hasWorker ? '' : 'muted'}">${escapeHtml(data.workerDisplay)}</td>
-          <th>연 락 처</th>
-          <td class="${data.hasPhone ? '' : 'muted'}">${escapeHtml(data.phoneDisplay)}</td>
-        </tr>
-      </tbody>
-    </table>
-    <p>본 기관은 대구광역시달구벌종합복지관이 주관하는 <strong>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</strong>에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</p>
-    <ol>
-      <li><strong>참여 실무자 교육 참석 보장:</strong> 집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 출장·공가를 적극 보장합니다.</li>
-      <li><strong>기관 내 스마트워크 시스템 전환 협조:</strong> 구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</li>
-      <li><strong>성과 평가 및 지역사회 확산 협조:</strong> 사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</li>
-    </ol>
-    <div class="date">2026년 &nbsp;&nbsp;&nbsp;&nbsp; 월 &nbsp;&nbsp;&nbsp;&nbsp; 일</div>
-    <div class="sign">
-      <p>${escapeHtml(data.signOrgDisplay)}</p>
-      <p><strong>기 관 장 : _____________________ &nbsp;(직인)</strong></p>
-    </div>
-    <div class="footer">대구광역시달구벌종합복지관장 귀하</div>
-  </div>
-  <script>
-    window.onload = function() {
-      setTimeout(function() {
-        window.focus();
-        window.print();
-      }, 250);
-    };
-  <\/script>
-</body>
-</html>`);
+        printWin.document.write(`<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"/><title>2027 새로고침 기관장 사업 참여 및 시스템 전환 동의서</title><style>@page{size:A4 portrait;margin:14mm 15mm;}*{box-sizing:border-box;}body{font-family:'Malgun Gothic','맑은 고딕','Noto Sans KR',sans-serif;color:#0F172A;margin:0;padding:12mm 10mm;line-height:1.65;word-break:keep-all;}.doc-wrap{max-width:720px;margin:0 auto;}.header{text-align:center;border-bottom:2px solid #0F172A;padding-bottom:14px;margin-bottom:22px;}.sub{font-size:12px;color:#64748B;margin:0 0 4px 0;}.title{font-size:22px;font-weight:800;margin:0;letter-spacing:-0.02em;}table{width:100%;border-collapse:collapse;table-layout:fixed;margin-bottom:22px;font-size:13.5px;}th,td{border:1px solid #64748B;padding:9px 11px;}th{background:#F8FAFC;text-align:center;font-weight:700;white-space:nowrap;}.muted{color:#94A3B8;}p,li{font-size:13.5px;}ol{padding-left:20px;margin:14px 0 30px 0;}li{margin-bottom:10px;}.date{text-align:center;font-weight:700;margin:28px 0;font-size:14px;}.sign{text-align:right;margin-bottom:34px;padding-right:8px;font-size:14px;}.sign p{margin:6px 0;}.footer{border-top:1px solid #CBD5E1;padding-top:16px;font-size:16px;font-weight:800;}@media print{body{padding:0;}}</style></head><body><div class="doc-wrap"><div class="header"><p class="sub">2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 「새로고침」</p><h1 class="title">기관장 사업 참여 및 시스템 전환 동의서</h1></div><table><colgroup><col style="width:18%"/><col style="width:38%"/><col style="width:14%"/><col style="width:30%"/></colgroup><tbody><tr><th>기 관 명</th><td colspan="3" class="${data.hasOrg ? '' : 'muted'}">${escapeHtml(data.orgDisplay)}</td></tr><tr><th>소 재 지</th><td colspan="3" class="${data.hasAddr ? '' : 'muted'}">${escapeHtml(data.addrDisplay)}</td></tr><tr><th>참여 실무자</th><td class="${data.hasWorker ? '' : 'muted'}">${escapeHtml(data.workerDisplay)}</td><th>연 락 처</th><td class="${data.hasPhone ? '' : 'muted'}">${escapeHtml(data.phoneDisplay)}</td></tr></tbody></table><p>본 기관은 대구광역시달구벌종합복지관이 주관하는 <strong>「2027 대구지역 사회복지기관 AI·업무자동화 스마트워크 지원사업 ‘새로고침’」</strong>에 참여하고자 하며, 아래 사항에 적극 동의하고 협조할 것을 확약합니다.</p><ol><li><strong>참여 실무자 교육 참석 보장:</strong> 집합실습교육 8회(기본 2027.1.14.~2.4. 매주 목 / 심화 2.11.~3.4. 매주 목, 단 2월 마지막 주 2.24.(수) 진행, 10:00~17:00) 및 정기 네트워크 간담회(연 5회) 참석을 위한 연수·출장을 적극 보장합니다.</li><li><strong>기관 내 스마트워크 시스템 전환 협조:</strong> 구글 워크스페이스 등 클라우드 협업 환경 도입, 기관 서식 템플릿화, AI 기반 업무자동화 도구 적용을 위한 기관 차원의 환경 조성 및 상·하반기 기관 방문 컨설팅(2회) 진행에 협조합니다.</li><li><strong>성과 평가 및 지역사회 확산 협조:</strong> 사전(1월)·사후(10월) 디지털 역량 및 행정업무 효율성 설문조사에 성실히 응답하며, 11~12월 성과공유회 및 실천 사례집(E-Book) 발간을 위한 변화 사례(Before-After) 공유에 동의합니다.</li></ol><div class="date">2026년 &nbsp;&nbsp;&nbsp;&nbsp; 월 &nbsp;&nbsp;&nbsp;&nbsp; 일</div><div class="sign"><p>${escapeHtml(data.signOrgDisplay)}</p><p><strong>기 관 장 : _____________________ &nbsp;(직인)</strong></p></div><div class="footer">대구광역시달구벌종합복지관장 귀하</div></div><script>window.onload=function(){setTimeout(function(){window.focus();window.print();},250);};<\/script></body></html>`);
         printWin.document.close();
         return;
       }
-
-      // 팝업이 차단된 경우 현재 화면 모달 + @media print로 안전 폴백
       openConsentModal();
-      setTimeout(() => {
-        window.print();
-      }, 200);
+      setTimeout(() => window.print(), 200);
     }
 
     /**
      * =====================================================================
-     * 2. 공통 유틸리티 및 스토리지 헬퍼
+     * 2. 공통 유틸리티 및 이전 임시저장(localStorage) 복구 도우미
      * =====================================================================
      */
     function safeCreateIcons() {
@@ -2562,72 +2337,26 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         .replace(/'/g, '&#039;');
     }
 
-    function formatNowTimestamp() {
-      const now = new Date();
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    }
-
-    function formatTodayDate() {
-      const now = new Date();
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-    }
-
-    function loadApplicants() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_SAMPLE_APPLICANTS));
-          return [];
-        }
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_SAMPLE_APPLICANTS));
-          return [];
-        }
-        return parsed;
-      } catch (err) {
-        console.error('로컬스토리지 로드 실패:', err);
-        return [];
-      }
-    }
-
-    function saveApplicants(list) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-      } catch (err) {
-        console.error('로컬스토리지 저장 실패:', err);
-        showToast('브라우저 저장 공간에 기록하는 중 오류가 발생했습니다.', 'error');
-      }
-    }
-
-    function loadQnaPosts() {
-      try {
-        const raw = localStorage.getItem(QNA_STORAGE_KEY);
-        if (!raw) {
-          localStorage.setItem(QNA_STORAGE_KEY, JSON.stringify(DEFAULT_SAMPLE_QNA));
-          return JSON.parse(JSON.stringify(DEFAULT_SAMPLE_QNA));
-        }
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) {
-          localStorage.setItem(QNA_STORAGE_KEY, JSON.stringify(DEFAULT_SAMPLE_QNA));
-          return JSON.parse(JSON.stringify(DEFAULT_SAMPLE_QNA));
-        }
-        return parsed;
-      } catch (err) {
-        console.error('Q&A 데이터 로드 실패:', err);
-        return JSON.parse(JSON.stringify(DEFAULT_SAMPLE_QNA));
-      }
-    }
-
-    function saveQnaPosts(posts) {
-      try {
-        localStorage.setItem(QNA_STORAGE_KEY, JSON.stringify(posts));
-      } catch (err) {
-        console.error('Q&A 데이터 저장 실패:', err);
-        showToast('문의 데이터를 저장하는 중 오류가 발생했습니다.', 'error');
-      }
+    function formatDisplayDateTime(val, dateOnly = false) {
+      if (!val) return '';
+      const s = String(val).trim();
+      if (dateOnly && /^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+      if (!dateOnly && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$/.test(s)) return s;
+      const d = new Date(s);
+      if (Number.isNaN(d.getTime())) return s;
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Seoul',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(d);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+      const h = get('hour') === '24' ? '00' : get('hour');
+      const datePart = `${get('year')}-${get('month')}-${get('day')}`;
+      return dateOnly ? datePart : `${datePart} ${h}:${get('minute')}`;
     }
 
     function showToast(message, type = 'info') {
@@ -2646,19 +2375,97 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         warning: 'alert-triangle',
         info: 'info',
       };
-
       toast.className = `pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-2xl border shadow-xl text-xs sm:text-sm font-medium transition-all duration-300 ${colorMap[type] || colorMap.info}`;
-      toast.innerHTML = `
-        <i data-lucide="${iconMap[type] || 'info'}" class="w-4 h-4 shrink-0 mt-0.5"></i>
-        <span class="leading-snug">${escapeHtml(message)}</span>
-      `;
+      toast.innerHTML = `<i data-lucide="${iconMap[type] || 'info'}" class="w-4 h-4 shrink-0 mt-0.5"></i><span class="leading-snug">${escapeHtml(message)}</span>`;
       container.appendChild(toast);
       safeCreateIcons();
-
       setTimeout(() => {
         toast.classList.add('opacity-0', 'translate-x-4');
         setTimeout(() => toast.remove(), 300);
-      }, 3400);
+      }, 3600);
+    }
+
+    function getLegacySavedApplicants() {
+      try {
+        const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (err) {
+        return [];
+      }
+    }
+
+    function checkLegacyDraftBanner() {
+      const form = document.getElementById('application-form');
+      if (!form) return;
+      const existing = document.getElementById('legacy-recovery-banner');
+      if (existing) existing.remove();
+
+      const legacyList = getLegacySavedApplicants();
+      if (legacyList.length === 0) return;
+      const latest = legacyList[0];
+
+      const banner = document.createElement('div');
+      banner.id = 'legacy-recovery-banner';
+      banner.className = 'mb-6 rounded-2xl bg-amber-50 border border-amber-300 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3';
+      banner.innerHTML = `
+        <div class="text-xs sm:text-sm text-amber-950 leading-relaxed">
+          <strong class="block font-extrabold mb-0.5">이전 접수 시스템에서 이 브라우저에 임시저장된 신청 내역이 발견되었습니다.</strong>
+          <span>${escapeHtml(latest.orgName || '')} (${escapeHtml(latest.submittedAt || '')}) — 내용을 불러온 뒤 <strong>기관장 동의서 파일만 다시 첨부</strong>해 제출해 주세요.</span>
+        </div>
+        <button type="button" onclick="restoreLegacyDraft()" class="shrink-0 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition">
+          이전 임시저장 내용 불러오기
+        </button>
+      `;
+      form.parentNode.insertBefore(banner, form);
+    }
+
+    function restoreLegacyDraft() {
+      const legacyList = getLegacySavedApplicants();
+      if (legacyList.length === 0) return;
+      const d = legacyList[0];
+
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ''; };
+      setVal('orgName', d.orgName);
+      setVal('facilityType', d.facilityType);
+      setVal('district', d.district);
+      setVal('staffCount', d.staffCount);
+      setVal('applicantName', d.applicantName);
+      setVal('applicantRole', d.applicantRole);
+      setVal('applicantPhone', d.applicantPhone);
+      setVal('applicantEmail', d.applicantEmail);
+      setVal('answerChallenge', d.answerChallenge);
+      setVal('answerAutomation', d.answerAutomation);
+      setVal('answerSpread', d.answerSpread);
+
+      document.querySelectorAll('input[name="hasItStaff"]').forEach((r) => {
+        r.checked = r.value === d.hasItStaff;
+      });
+      const tools = Array.isArray(d.currentTools) ? d.currentTools : [];
+      document.querySelectorAll('input[name="currentTools"]').forEach((cb) => {
+        cb.checked = tools.includes(cb.value);
+      });
+
+      updateCharCount('answerChallenge', 'count-challenge');
+      updateCharCount('answerAutomation', 'count-automation');
+      updateCharCount('answerSpread', 'count-spread');
+      syncConsentDocument();
+      showToast('이전 임시저장 내용을 불러왔습니다. 동의서 파일을 다시 첨부하고 최종 제출해 주세요.', 'success');
+    }
+
+    function injectAdminRefreshButton() {
+      if (document.getElementById('admin-refresh-btn')) return;
+      const csvBtn = document.querySelector('#admin-dashboard-content button[onclick="exportApplicantsCSV()"]');
+      if (!csvBtn || !csvBtn.parentNode) return;
+      const btn = document.createElement('button');
+      btn.id = 'admin-refresh-btn';
+      btn.type = 'button';
+      btn.onclick = () => refreshAdminDashboard(true);
+      btn.className = 'px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-navy font-bold text-xs sm:text-sm transition flex items-center gap-1.5';
+      btn.innerHTML = '<i data-lucide="refresh-cw" class="w-4 h-4"></i>새로고침';
+      csvBtn.parentNode.insertBefore(btn, csvBtn);
+      safeCreateIcons();
     }
 
     /**
@@ -2672,7 +2479,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       const target = document.getElementById(`view-${viewName}`);
       if (target) target.classList.remove('hidden');
 
-      // 데스크톱 탭 하이라이트
       document.querySelectorAll('.nav-btn').forEach((btn) => {
         const active = btn.dataset.nav === viewName;
         btn.className = active
@@ -2680,7 +2486,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           : 'nav-btn px-3.5 py-2 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 hover:text-navy transition-all flex items-center gap-1.5 whitespace-nowrap';
       });
 
-      // 모바일 탭 하이라이트
       document.querySelectorAll('.nav-btn-mobile').forEach((btn) => {
         const active = btn.dataset.navMobile === viewName;
         btn.className = active
@@ -2688,12 +2493,9 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           : 'nav-btn-mobile flex-1 whitespace-nowrap px-2 py-2 rounded-lg text-xs font-semibold text-center text-slate-600 bg-slate-100/80 transition';
       });
 
-      if (viewName === 'qna') {
-        renderQnaView();
-      }
-      if (viewName === 'admin' && isAdminUnlocked) {
-        renderAdminDashboard();
-      }
+      if (viewName === 'apply') checkLegacyDraftBanner();
+      if (viewName === 'qna') renderQnaView();
+      if (viewName === 'admin' && isAdminUnlocked) refreshAdminDashboard(false);
 
       window.scrollTo({ top: 0, behavior: 'smooth' });
       safeCreateIcons();
@@ -2715,32 +2517,25 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           ? 'curr-tab-btn p-4 rounded-2xl border-2 border-tealbrand bg-navy text-white text-left shadow-md transition-all'
           : 'curr-tab-btn p-4 rounded-2xl border border-slate-200 bg-white text-navy hover:border-tealbrand/50 hover:bg-slate-50 text-left transition-all';
       });
-
       safeCreateIcons();
     }
 
     /**
      * =====================================================================
-     * 5. VIEW 2: 참가 신청 폼 인터랙션 & 검증 & 제출
+     * 5. VIEW 2: 참가 신청 폼 인터랙션 & 실서버 제출 (파일 Base64 포함)
      * =====================================================================
      */
     function formatPhoneInput(input) {
       const digits = input.value.replace(/\D/g, '').slice(0, 11);
-      if (digits.length < 4) {
-        input.value = digits;
-      } else if (digits.length < 8) {
-        input.value = `${digits.slice(0, 3)}-${digits.slice(3)}`;
-      } else {
-        input.value = `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
-      }
+      if (digits.length < 4) input.value = digits;
+      else if (digits.length < 8) input.value = `${digits.slice(0, 3)}-${digits.slice(3)}`;
+      else input.value = `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
     }
 
     function updateCharCount(textareaId, countId) {
       const el = document.getElementById(textareaId);
       const countEl = document.getElementById(countId);
-      if (el && countEl) {
-        countEl.textContent = el.value.length;
-      }
+      if (el && countEl) countEl.textContent = el.value.length;
     }
 
     function handleFileSelect(file) {
@@ -2755,13 +2550,17 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         showToast('파일 크기는 10MB 이하로 첨부해 주세요.', 'error');
         return;
       }
-
       const sizeText =
         file.size >= 1024 * 1024
           ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
           : `${Math.max(1, Math.round(file.size / 1024))} KB`;
 
-      selectedConsentFileMeta = { name: file.name, size: sizeText };
+      selectedConsentFile = file;
+      selectedConsentFileMeta = {
+        name: file.name,
+        size: sizeText,
+        mimeType: file.type || guessMimeType(file.name),
+      };
       document.getElementById('file-placeholder').classList.add('hidden');
       document.getElementById('file-selected-info').classList.remove('hidden');
       document.getElementById('selected-file-name').textContent = file.name;
@@ -2771,6 +2570,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
 
     function clearSelectedFile(event) {
       if (event) event.stopPropagation();
+      selectedConsentFile = null;
       selectedConsentFileMeta = null;
       document.getElementById('consentFile').value = '';
       document.getElementById('file-placeholder').classList.remove('hidden');
@@ -2780,39 +2580,22 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     function setupDragAndDrop() {
       const dropzone = document.getElementById('file-dropzone');
       if (!dropzone) return;
-
       ['dragenter', 'dragover'].forEach((ev) => {
         dropzone.addEventListener(ev, (e) => {
           e.preventDefault();
           dropzone.classList.add('border-tealbrand', 'bg-tealbrand-soft/30');
         });
       });
-
       ['dragleave', 'drop'].forEach((ev) => {
         dropzone.addEventListener(ev, (e) => {
           e.preventDefault();
           dropzone.classList.remove('border-tealbrand', 'bg-tealbrand-soft/30');
         });
       });
-
       dropzone.addEventListener('drop', (e) => {
         const files = e.dataTransfer?.files;
-        if (files && files.length > 0) {
-          handleFileSelect(files[0]);
-        }
+        if (files && files.length > 0) handleFileSelect(files[0]);
       });
-    }
-
-    function generateNextRegId(list) {
-      let maxNum = 0;
-      list.forEach((item) => {
-        const match = String(item.id || '').match(/RF2027-(\d+)/);
-        if (match) {
-          const n = parseInt(match[1], 10);
-          if (n > maxNum) maxNum = n;
-        }
-      });
-      return `RF2027-${String(maxNum + 1).padStart(3, '0')}`;
     }
 
     function focusAndWarn(elementId, message) {
@@ -2827,6 +2610,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     async function handleApplicationSubmit(event) {
       event.preventDefault();
       const form = event.target;
+      const submitBtn = form.querySelector('button[type="submit"]');
 
       const orgName = document.getElementById('orgName').value.trim();
       const facilityType = document.getElementById('facilityType').value;
@@ -2873,61 +2657,56 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         showToast('필수 확약 및 개인정보 동의 항목에 모두 체크해 주세요.', 'error');
         return;
       }
-      if (!selectedConsentFileMeta) {
+      if (!selectedConsentFile || !selectedConsentFileMeta) {
         showToast('기관장 참여 동의서 파일(날인본)을 첨부해 주세요.', 'error');
         document.getElementById('file-dropzone').scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
       }
 
       const currentTools = Array.from(form.querySelectorAll('input[name="currentTools"]:checked')).map((el) => el.value);
-      const list = loadApplicants();
-      const newRegId = generateNextRegId(list);
 
-      const newApplication = {
-        id: newRegId,
-        submittedAt: formatNowTimestamp(),
-        orgName,
-        facilityType,
-        district,
-        staffCount,
-        hasItStaff: hasItStaffEl.value,
-        applicantName,
-        applicantRole,
-        applicantPhone,
-        applicantEmail,
-        currentTools: currentTools.length > 0 ? currentTools : ['미선택'],
-        answerChallenge,
-        answerAutomation,
-        answerSpread,
-        fileName: selectedConsentFileMeta.name,
-        fileSize: selectedConsentFileMeta.size,
-        status: '접수완료',
-      };
+      try {
+        setButtonLoading(submitBtn, true, '신청서 및 동의서 서버 전송 중...');
+        const fileBase64 = await fileToBase64(selectedConsentFile);
 
-      list.unshift(newApplication);
-      saveApplicants(list);
-      latestSubmittedApp = newApplication;
+        const payload = {
+          orgName,
+          facilityType,
+          district,
+          staffCount,
+          hasItStaff: hasItStaffEl.value,
+          applicantName,
+          applicantRole,
+          applicantPhone,
+          applicantEmail,
+          currentTools: currentTools.length > 0 ? currentTools : ['미선택'],
+          answerChallenge,
+          answerAutomation,
+          answerSpread,
+          fileName: selectedConsentFileMeta.name,
+          fileSize: selectedConsentFileMeta.size,
+          fileMimeType: selectedConsentFileMeta.mimeType,
+          fileBase64,
+        };
 
-      if (GAS_ENDPOINT_URL) {
-        try {
-          await fetch(GAS_ENDPOINT_URL, {
-            method: 'POST',
-            mode: 'no-cors',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(newApplication),
-          });
-        } catch (err) {
-          console.warn('Google Apps Script 전송 중 경고:', err);
-        }
+        const res = await callGasApi('submitApplication', { payload });
+        const savedApp = res.application;
+        latestSubmittedApp = savedApp;
+
+        document.getElementById('apply-form-container').classList.add('hidden');
+        document.getElementById('apply-success-container').classList.remove('hidden');
+        document.getElementById('success-reg-id').textContent = savedApp.id;
+        document.getElementById('success-summary-text').textContent =
+          `${savedApp.orgName} (${savedApp.applicantName} / ${savedApp.applicantPhone}) · ${formatDisplayDateTime(savedApp.submittedAt)} 서버 저장 완료`;
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        safeCreateIcons();
+        showToast(`접수번호 ${savedApp.id}로 서버 접수가 완료되었습니다.`, 'success');
+      } catch (err) {
+        console.error('신청 제출 실패:', err);
+        showToast(`신청서 전송 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
-
-      document.getElementById('apply-form-container').classList.add('hidden');
-      document.getElementById('apply-success-container').classList.remove('hidden');
-      document.getElementById('success-reg-id').textContent = newRegId;
-      document.getElementById('success-summary-text').textContent = `${orgName} (${applicantName} / ${applicantPhone}) · ${newApplication.submittedAt} 접수`;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      safeCreateIcons();
-      showToast(`접수번호 ${newRegId}로 신청이 완료되었습니다.`, 'success');
     }
 
     function copyRegistrationId() {
@@ -2963,12 +2742,13 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       updateCharCount('answerSpread', 'count-spread');
       document.getElementById('apply-success-container').classList.add('hidden');
       document.getElementById('apply-form-container').classList.remove('hidden');
+      checkLegacyDraftBanner();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     /**
      * =====================================================================
-     * 7. VIEW 3: 접수 확인 로직
+     * 7. VIEW 3: 접수 확인 로직 (구글 시트 실시간 조회)
      * =====================================================================
      */
     function fillSampleLookup(orgName, last4) {
@@ -2983,26 +2763,36 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       performLookup();
     }
 
-    function performLookup() {
+    async function performLookup() {
       const orgQuery = document.getElementById('lookupOrg').value.trim();
-      const phoneLast4 = document.getElementById('lookupPhoneLast4').value.trim();
+      const phoneLast4 = document.getElementById('lookupPhoneLast4').value.replace(/\D/g, '').slice(0, 4);
       const regIdQuery = document.getElementById('lookupRegId').value.trim().toUpperCase();
-      const list = loadApplicants();
+      const submitBtn = document.querySelector('#lookup-form button[type="submit"]');
+      const area = document.getElementById('lookup-result-area');
 
-      let matched = null;
-      if (regIdQuery) {
-        matched = list.find((item) => item.id.toUpperCase() === regIdQuery);
-      } else if (orgQuery && phoneLast4) {
-        matched = list.find((item) => {
-          const digits = item.applicantPhone.replace(/\D/g, '');
-          return item.orgName.includes(orgQuery) && digits.endsWith(phoneLast4);
-        });
-      } else {
+      if (!regIdQuery && (!orgQuery || !phoneLast4)) {
         showToast('접수번호를 입력하거나, 기관명과 휴대전화 뒷 4자리를 모두 입력해 주세요.', 'warning');
         return;
       }
+      if (!regIdQuery && phoneLast4.length !== 4) {
+        showToast('휴대전화 뒷 4자리를 숫자로 정확히 입력해 주세요.', 'warning');
+        return;
+      }
 
-      renderLookupResult(matched);
+      area.innerHTML = `<div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">접수 내역을 서버에서 조회하고 있습니다...</div>`;
+      try {
+        setButtonLoading(submitBtn, true, '조회 중...');
+        const res = await callGasApi('lookupApplication', {
+          payload: { regId: regIdQuery, orgName: orgQuery, phoneLast4 },
+        });
+        renderLookupResult(res.application || null);
+      } catch (err) {
+        console.error('접수 조회 실패:', err);
+        area.innerHTML = `<div class="bg-rose-50 rounded-2xl border border-rose-200 p-6 text-center text-sm text-rose-700 font-medium">${escapeHtml(err.message)}</div>`;
+        showToast(`조회 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
     }
 
     function getStatusBadgeHtml(status) {
@@ -3020,13 +2810,15 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     function renderLookupResult(app) {
       const area = document.getElementById('lookup-result-area');
       if (!app) {
+        const hasLegacy = getLegacySavedApplicants().length > 0;
         area.innerHTML = `
           <div class="bg-white rounded-2xl border border-slate-200 p-8 text-center">
             <div class="w-12 h-12 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
               <i data-lucide="search-x" class="w-6 h-6"></i>
             </div>
-            <h3 class="text-base font-bold text-navy mb-1">일치하는 접수 내역을 찾을 수 없습니다</h3>
+            <h3 class="text-base font-bold text-navy mb-1">서버에서 일치하는 접수 내역을 찾을 수 없습니다</h3>
             <p class="text-xs sm:text-sm text-slate-500">기관명, 휴대전화 뒷 4자리 또는 접수번호를 다시 확인해 주세요.</p>
+            ${hasLegacy ? '<p class="text-xs text-amber-700 font-semibold mt-3">※ 시스템 점검 전 이 브라우저에 임시저장된 신청 내역이 있습니다. [참가 신청] 탭에서 내용을 불러와 재제출해 주세요.</p>' : ''}
           </div>
         `;
         safeCreateIcons();
@@ -3037,7 +2829,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         <div class="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
           <div class="bg-navy px-6 py-5 text-white flex flex-wrap items-center justify-between gap-3">
             <div>
-              <span class="text-xs font-semibold text-teal-300">접수번호 ${escapeHtml(app.id)} · ${escapeHtml(app.submittedAt)}</span>
+              <span class="text-xs font-semibold text-teal-300">접수번호 ${escapeHtml(app.id)} · ${escapeHtml(formatDisplayDateTime(app.submittedAt))}</span>
               <h3 class="text-xl font-extrabold mt-0.5">${escapeHtml(app.orgName)}</h3>
             </div>
             <div>${getStatusBadgeHtml(app.status)}</div>
@@ -3086,7 +2878,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
                   <span class="block text-sm font-bold text-navy truncate">${escapeHtml(app.fileName)} (${escapeHtml(app.fileSize)})</span>
                 </div>
               </div>
-              <span class="text-xs font-bold text-emerald-700 shrink-0">첨부 확인됨</span>
+              <span class="text-xs font-bold text-emerald-700 shrink-0">${app.fileUrl ? '서버 저장 확인됨' : '첨부 확인됨'}</span>
             </div>
           </div>
         </div>
@@ -3096,7 +2888,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
 
     /**
      * =====================================================================
-     * 8. VIEW 4: 신청 문의 Q&A 게시판 로직 (공개/비공개 · 비밀번호 · 댓글/답변)
+     * 8. VIEW 4: 신청 문의 Q&A 게시판 로직 (구글 시트 실시간 연동)
      * =====================================================================
      */
     function getQnaStatusBadgeHtml(status) {
@@ -3111,9 +2903,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       const card = document.getElementById('qna-write-card');
       const btn = document.getElementById('qna-toggle-write-btn');
 
-      if (card) {
-        card.classList.toggle('hidden', !isQnaWriteOpen);
-      }
+      if (card) card.classList.toggle('hidden', !isQnaWriteOpen);
       if (btn) {
         if (isQnaWriteOpen) {
           btn.textContent = '작성 닫기';
@@ -3123,35 +2913,42 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           btn.className = 'self-start sm:self-auto bg-[#1D63FF] hover:bg-[#1552D6] text-white font-bold px-5 py-2.5 rounded-xl shadow-sm text-sm transition active:scale-95 shrink-0';
         }
       }
-
-      if (isQnaWriteOpen) {
-        setTimeout(() => document.getElementById('qnaTitle')?.focus(), 50);
-      }
+      if (isQnaWriteOpen) setTimeout(() => document.getElementById('qnaTitle')?.focus(), 50);
     }
 
-    function renderQnaView() {
+    async function renderQnaView() {
       const adminBanner = document.getElementById('qna-admin-banner');
-      if (adminBanner) {
-        adminBanner.classList.toggle('hidden', !isAdminUnlocked);
-      }
+      if (adminBanner) adminBanner.classList.toggle('hidden', !isAdminUnlocked);
 
-      const posts = loadQnaPosts();
       const listCard = document.getElementById('qna-list-card');
       if (!listCard) return;
 
-      if (posts.length === 0) {
+      listCard.innerHTML = `<div class="py-12 px-6 text-center text-slate-400 text-sm">문의글을 불러오고 있습니다...</div>`;
+
+      try {
+        const res = await callGasApi('qnaList', { passcode: isAdminUnlocked ? adminPasscode : '' });
+        qnaPostsCache = Array.isArray(res.posts) ? res.posts : [];
+      } catch (err) {
+        console.error('Q&A 목록 조회 실패:', err);
+        listCard.innerHTML = `<div class="py-12 px-6 text-center text-rose-600 text-sm font-medium">문의 목록을 불러오지 못했습니다: ${escapeHtml(err.message)}</div>`;
+        return;
+      }
+
+      if (qnaPostsCache.length === 0) {
         listCard.innerHTML = `
           <div class="py-14 px-6 text-center text-slate-400 text-sm">
             등록된 문의글이 아직 없습니다. 우측 상단의 <strong class="text-slate-600">질문하기</strong> 버튼으로 첫 문의를 남겨 보세요.
           </div>
         `;
+        updateAdminUnansweredBadgeFromCache();
         return;
       }
 
-      listCard.innerHTML = posts
+      listCard.innerHTML = qnaPostsCache
         .map((post) => {
-          const isLockedForUser = post.isSecret && !isAdminUnlocked;
-          const replyCount = Array.isArray(post.replies) ? post.replies.length : 0;
+          const isPrivate = Boolean(post.isPrivate);
+          const isLockedForUser = isPrivate && !isAdminUnlocked;
+          const commentCount = Number(post.commentCount || 0);
 
           let titleHtml = '';
           if (isLockedForUser) {
@@ -3161,26 +2958,25 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
                 <span class="truncate">비밀글입니다</span>
               </span>
             `;
-          } else if (post.isSecret && isAdminUnlocked) {
+          } else if (isPrivate && isAdminUnlocked) {
             titleHtml = `
               <span class="inline-flex items-center gap-1.5 text-sm sm:text-[15px] text-slate-800 font-medium min-w-0">
                 <span aria-hidden="true">🔒</span>
                 <span class="truncate">${escapeHtml(post.title)}</span>
                 <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-bold shrink-0">[비공개]</span>
-                ${replyCount > 0 ? `<span class="text-xs font-bold text-[#1D63FF] shrink-0">[${replyCount}]</span>` : ''}
+                ${commentCount > 0 ? `<span class="text-xs font-bold text-[#1D63FF] shrink-0">[${commentCount}]</span>` : ''}
               </span>
             `;
           } else {
             titleHtml = `
               <span class="inline-flex items-center gap-1.5 text-sm sm:text-[15px] text-slate-800 font-medium min-w-0">
                 <span class="truncate">${escapeHtml(post.title)}</span>
-                ${replyCount > 0 ? `<span class="text-xs font-bold text-[#1D63FF] shrink-0">[${replyCount}]</span>` : ''}
+                ${commentCount > 0 ? `<span class="text-xs font-bold text-[#1D63FF] shrink-0">[${commentCount}]</span>` : ''}
               </span>
             `;
           }
 
           const authorText = isLockedForUser ? '비공개' : (post.author || '익명');
-
           return `
             <button
               type="button"
@@ -3193,19 +2989,20 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
               </div>
               <div class="flex items-center justify-end gap-3.5 text-xs sm:text-sm text-slate-400 shrink-0 pl-1 sm:pl-0">
                 <span class="truncate max-w-[140px]">${escapeHtml(authorText)}</span>
-                <span class="tabular-nums whitespace-nowrap">${escapeHtml(post.createdAt)}</span>
+                <span class="tabular-nums whitespace-nowrap">${escapeHtml(formatDisplayDateTime(post.createdAt, true))}</span>
               </div>
             </button>
           `;
         })
         .join('');
 
-      updateAdminUnansweredBadge();
+      updateAdminUnansweredBadgeFromCache();
       safeCreateIcons();
     }
 
-    function handleQnaSubmit(event) {
+    async function handleQnaSubmit(event) {
       event.preventDefault();
+      const submitBtn = event.target.querySelector('button[type="submit"]');
 
       const title = document.getElementById('qnaTitle').value.trim();
       const author = document.getElementById('qnaAuthor').value.trim();
@@ -3215,38 +3012,36 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
 
       if (!title) return focusAndWarn('qnaTitle', '문의 제목을 입력해 주세요.');
       if (!content) return focusAndWarn('qnaContent', '문의 내용을 입력해 주세요.');
-      if (password.length < 4) {
-        return focusAndWarn('qnaPassword', '비밀번호는 4자 이상 입력해 주세요.');
+      if (password.length < 4) return focusAndWarn('qnaPassword', '비밀번호는 4자 이상 입력해 주세요.');
+
+      try {
+        setButtonLoading(submitBtn, true, '문의 등록 중...');
+        await callGasApi('qnaCreate', {
+          payload: {
+            title,
+            author: author || '익명',
+            content,
+            isPrivate: visibility === 'secret',
+            password,
+          },
+        });
+        document.getElementById('qna-write-form').reset();
+        toggleQnaWriteForm(false);
+        await renderQnaView();
+        showToast('문의가 정상적으로 등록되었습니다.', 'success');
+      } catch (err) {
+        console.error('문의 등록 실패:', err);
+        showToast(`문의 등록 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
-
-      const posts = loadQnaPosts();
-      const newPost = {
-        id: `QNA-${Date.now().toString().slice(-6)}`,
-        title,
-        author: author || '익명',
-        content,
-        isSecret: visibility === 'secret',
-        password,
-        status: '답변 대기',
-        createdAt: formatTodayDate(),
-        replies: [],
-      };
-
-      posts.unshift(newPost);
-      saveQnaPosts(posts);
-
-      document.getElementById('qna-write-form').reset();
-      toggleQnaWriteForm(false);
-      renderQnaView();
-      showToast('문의가 정상적으로 등록되었습니다.', 'success');
     }
 
     function handleQnaRowClick(postId) {
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === postId);
+      const post = qnaPostsCache.find((p) => p.id === postId);
       if (!post) return;
 
-      if (post.isSecret && !isAdminUnlocked) {
+      if (post.isPrivate && !isAdminUnlocked) {
         pendingUnlockQnaId = postId;
         const input = document.getElementById('qnaUnlockInput');
         if (input) input.value = '';
@@ -3257,7 +3052,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         return;
       }
 
-      openQnaDetailModal(postId);
+      fetchAndOpenQnaDetail(postId, '');
     }
 
     function closeQnaPasswordModal() {
@@ -3266,41 +3061,63 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       document.body.classList.remove('overflow-hidden');
     }
 
-    function handleQnaPasswordUnlock(event) {
+    async function handleQnaPasswordUnlock(event) {
       event.preventDefault();
       if (!pendingUnlockQnaId) return;
-
       const entered = document.getElementById('qnaUnlockInput').value.trim();
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === pendingUnlockQnaId);
-      if (!post) {
-        closeQnaPasswordModal();
-        return;
-      }
+      const submitBtn = event.target.querySelector('button[type="submit"]');
+      const targetId = pendingUnlockQnaId;
 
-      if (entered === post.password || entered === ADMIN_PASSCODE) {
-        const targetId = pendingUnlockQnaId;
+      try {
+        setButtonLoading(submitBtn, true, '확인 중...');
+        const res = await callGasApi('qnaDetail', {
+          payload: { id: targetId, password: entered, adminPasscode: '' },
+        });
         closeQnaPasswordModal();
-        openQnaDetailModal(targetId);
-      } else {
-        showToast('비밀번호가 일치하지 않습니다.', 'error');
+        currentOpenQnaId = targetId;
+        currentQnaDetail = res.post;
+        currentQnaPassword = entered;
+        isAdminConfirmingQnaDelete = false;
+        isUserQnaDeleteOpen = false;
+        renderQnaDetailModal();
+        document.getElementById('qna-detail-modal').classList.remove('hidden');
+        document.body.classList.add('overflow-hidden');
+        safeCreateIcons();
+      } catch (err) {
+        showToast(err.message || '비밀번호가 일치하지 않습니다.', 'error');
         document.getElementById('qnaUnlockInput')?.select();
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
     }
 
-    function openQnaDetailModal(postId) {
-      currentOpenQnaId = postId;
-      isAdminConfirmingQnaDelete = false;
-      isUserQnaDeleteOpen = false;
-
-      renderQnaDetailModal();
-      document.getElementById('qna-detail-modal').classList.remove('hidden');
-      document.body.classList.add('overflow-hidden');
-      safeCreateIcons();
+    async function fetchAndOpenQnaDetail(postId, password) {
+      try {
+        const res = await callGasApi('qnaDetail', {
+          payload: {
+            id: postId,
+            password: password || '',
+            adminPasscode: isAdminUnlocked ? adminPasscode : '',
+          },
+        });
+        currentOpenQnaId = postId;
+        currentQnaDetail = res.post;
+        currentQnaPassword = password || '';
+        isAdminConfirmingQnaDelete = false;
+        isUserQnaDeleteOpen = false;
+        renderQnaDetailModal();
+        document.getElementById('qna-detail-modal').classList.remove('hidden');
+        document.body.classList.add('overflow-hidden');
+        safeCreateIcons();
+      } catch (err) {
+        showToast(`게시글을 불러오지 못했습니다: ${err.message}`, 'error');
+      }
     }
 
     function closeQnaDetailModal() {
       currentOpenQnaId = null;
+      currentQnaDetail = null;
+      currentQnaPassword = '';
       isAdminConfirmingQnaDelete = false;
       isUserQnaDeleteOpen = false;
       document.getElementById('qna-detail-modal').classList.add('hidden');
@@ -3308,65 +3125,57 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
     }
 
     function renderQnaDetailModal() {
-      if (!currentOpenQnaId) return;
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === currentOpenQnaId);
+      const post = currentQnaDetail;
       if (!post) {
         closeQnaDetailModal();
         return;
       }
 
-      // 헤더 배지 업데이트
       document.getElementById('qna-detail-status-badge').innerHTML = getQnaStatusBadgeHtml(post.status);
-      document.getElementById('qna-detail-secret-badge').innerHTML = post.isSecret
+      document.getElementById('qna-detail-secret-badge').innerHTML = post.isPrivate
         ? '<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">🔒 비공개 글</span>'
         : '<span class="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-100 text-slate-600 text-xs font-semibold">공개 글</span>';
 
-      const replies = Array.isArray(post.replies) ? post.replies : [];
+      const comments = Array.isArray(post.comments) ? post.comments : [];
 
-      const repliesHtml =
-        replies.length === 0
-          ? `
-            <div class="rounded-2xl bg-slate-50 border border-slate-200/80 p-5 text-center text-xs sm:text-sm text-slate-400">
-              아직 등록된 답변이 없습니다. 담당자 확인 후 신속히 답변드리겠습니다.
-            </div>
-          `
-          : replies
-              .map((rep) => {
-                if (rep.isAdmin) {
+      const commentsHtml =
+        comments.length === 0
+          ? `<div class="rounded-2xl bg-slate-50 border border-slate-200/80 p-5 text-center text-xs sm:text-sm text-slate-400">아직 등록된 답변이 없습니다. 담당자 확인 후 신속히 답변드리겠습니다.</div>`
+          : comments
+              .map((cmt) => {
+                if (cmt.isAdmin) {
                   return `
                     <div class="rounded-2xl bg-tealbrand-soft/60 border border-tealbrand/30 p-4 sm:p-5">
                       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                         <div class="flex items-center gap-2">
                           <span class="px-2.5 py-0.5 rounded-full bg-navy text-white text-[11px] font-extrabold">복지관 담당자 공식 답변</span>
-                          <span class="text-xs font-bold text-navy">${escapeHtml(rep.author)}</span>
+                          <span class="text-xs font-bold text-navy">${escapeHtml(cmt.author)}</span>
                         </div>
-                        <span class="text-xs text-slate-500 tabular-nums">${escapeHtml(rep.createdAt)}</span>
+                        <span class="text-xs text-slate-500 tabular-nums">${escapeHtml(formatDisplayDateTime(cmt.createdAt))}</span>
                       </div>
-                      <p class="text-sm text-slate-800 leading-relaxed whitespace-pre-line">${escapeHtml(rep.content)}</p>
+                      <p class="text-sm text-slate-800 leading-relaxed whitespace-pre-line">${escapeHtml(cmt.content)}</p>
                     </div>
                   `;
                 }
                 return `
                   <div class="rounded-2xl bg-slate-50 border border-slate-200 p-4">
                     <div class="flex items-center justify-between gap-2 mb-2">
-                      <span class="text-xs font-bold text-slate-700">${escapeHtml(rep.author || '익명')}</span>
-                      <span class="text-xs text-slate-400 tabular-nums">${escapeHtml(rep.createdAt)}</span>
+                      <span class="text-xs font-bold text-slate-700">${escapeHtml(cmt.author || '익명')}</span>
+                      <span class="text-xs text-slate-400 tabular-nums">${escapeHtml(formatDisplayDateTime(cmt.createdAt))}</span>
                     </div>
-                    <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-line">${escapeHtml(rep.content)}</p>
+                    <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-line">${escapeHtml(cmt.content)}</p>
                   </div>
                 `;
               })
               .join('');
 
-      // 하단 댓글 / 공식 답변 작성 폼 + 삭제 영역
       let actionAreaHtml = '';
       if (isAdminUnlocked) {
         const adminDeleteBlock = isAdminConfirmingQnaDelete
           ? `
             <div class="flex items-center gap-2">
               <span class="text-xs font-bold text-rose-600">정말 이 게시글을 삭제할까요?</span>
-              <button type="button" onclick="confirmAdminDeleteQna()" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition">삭제 확인</button>
+              <button type="button" onclick="confirmAdminDeleteQna(this)" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition">삭제 확인</button>
               <button type="button" onclick="toggleAdminDeleteQnaConfirm(false)" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-bold transition">취소</button>
             </div>
           `
@@ -3384,49 +3193,23 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
               관리자 모드 — 복지관 담당자 공식 답변 작성
             </div>
             <form onsubmit="handleAdminReplySubmit(event)" class="space-y-3">
-              <textarea
-                id="qnaAdminReplyInput"
-                rows="3"
-                required
-                placeholder="신청 기관 담당자에게 안내할 공식 답변을 입력하세요..."
-                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-tealbrand transition"
-              ></textarea>
+              <textarea id="qnaAdminReplyInput" rows="3" required placeholder="신청 기관 담당자에게 안내할 공식 답변을 입력하세요..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-tealbrand transition"></textarea>
               <div class="flex flex-wrap items-center justify-between gap-3">
-                <label class="inline-flex items-center gap-2 cursor-pointer text-xs sm:text-sm font-medium text-slate-700">
-                  <input type="checkbox" id="qnaMarkAnsweredCheck" checked class="w-4 h-4 accent-tealbrand" />
-                  <span>등록 시 '답변 완료' 상태로 변경</span>
-                </label>
-                <button
-                  type="submit"
-                  class="px-5 py-2.5 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-xs sm:text-sm shadow-sm transition"
-                >
-                  공식 답변 등록
-                </button>
+                <span class="text-xs text-slate-600 font-medium">※ 등록 시 '답변 완료' 상태로 자동 변경됩니다.</span>
+                <button type="submit" class="px-5 py-2.5 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-xs sm:text-sm shadow-sm transition">공식 답변 등록</button>
               </div>
             </form>
-            <div class="pt-3 border-t border-slate-200 flex items-center justify-end">
-              ${adminDeleteBlock}
-            </div>
+            <div class="pt-3 border-t border-slate-200 flex items-center justify-end">${adminDeleteBlock}</div>
           </div>
         `;
       } else {
         const userDeletePanel = isUserQnaDeleteOpen
           ? `
             <form onsubmit="handleUserDeleteQna(event)" class="mt-3 p-3.5 rounded-xl bg-rose-50/70 border border-rose-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-              <input
-                type="password"
-                id="qnaUserDeletePassword"
-                required
-                placeholder="작성 시 비밀번호 입력"
-                class="flex-1 px-3 py-2 rounded-lg border border-rose-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
-              />
+              <input type="password" id="qnaUserDeletePassword" required placeholder="작성 시 비밀번호 입력" class="flex-1 px-3 py-2 rounded-lg border border-rose-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-rose-500" />
               <div class="flex items-center gap-2">
-                <button type="submit" class="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition whitespace-nowrap">
-                  삭제 실행
-                </button>
-                <button type="button" onclick="toggleUserDeleteQnaPanel(false)" class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-bold transition whitespace-nowrap">
-                  취소
-                </button>
+                <button type="submit" class="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition whitespace-nowrap">삭제 실행</button>
+                <button type="button" onclick="toggleUserDeleteQnaPanel(false)" class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-bold transition whitespace-nowrap">취소</button>
               </div>
             </form>
           `
@@ -3436,35 +3219,13 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           <div class="rounded-2xl bg-slate-50 border border-slate-200 p-4 sm:p-5 space-y-3">
             <h4 class="text-xs font-extrabold text-slate-700">추가 댓글 남기기</h4>
             <form onsubmit="handleUserCommentSubmit(event)" class="space-y-2.5">
-              <input
-                type="text"
-                id="qnaUserCommentAuthor"
-                maxlength="40"
-                placeholder="작성자 (선택, 미입력 시 익명)"
-                class="w-full sm:w-64 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#1D63FF] transition"
-              />
-              <textarea
-                id="qnaUserCommentInput"
-                rows="2"
-                required
-                placeholder="추가로 궁금한 사항이나 댓글을 남겨 주세요."
-                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1D63FF] transition"
-              ></textarea>
+              <input type="text" id="qnaUserCommentAuthor" maxlength="40" placeholder="작성자 (선택, 미입력 시 익명)" class="w-full sm:w-64 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#1D63FF] transition" />
+              <textarea id="qnaUserCommentInput" rows="2" required placeholder="추가로 궁금한 사항이나 댓글을 남겨 주세요." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1D63FF] transition"></textarea>
               <div class="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onclick="toggleUserDeleteQnaPanel()"
-                  class="text-xs font-semibold text-slate-400 hover:text-rose-600 transition flex items-center gap-1"
-                >
-                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                  게시글 삭제
+                <button type="button" onclick="toggleUserDeleteQnaPanel()" class="text-xs font-semibold text-slate-400 hover:text-rose-600 transition flex items-center gap-1">
+                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>게시글 삭제
                 </button>
-                <button
-                  type="submit"
-                  class="px-4 py-2 rounded-xl bg-[#1D63FF] hover:bg-[#1552D6] text-white font-bold text-xs sm:text-sm transition"
-                >
-                  댓글 등록
-                </button>
+                <button type="submit" class="px-4 py-2 rounded-xl bg-[#1D63FF] hover:bg-[#1552D6] text-white font-bold text-xs sm:text-sm transition">댓글 등록</button>
               </div>
             </form>
             ${userDeletePanel}
@@ -3473,100 +3234,87 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       }
 
       document.getElementById('qna-detail-body').innerHTML = `
-        <!-- 질문 본문 -->
         <div class="pb-5 border-b border-slate-100">
-          <h3 class="text-lg sm:text-xl font-extrabold text-slate-900 leading-snug mb-2">
-            ${escapeHtml(post.title)}
-          </h3>
+          <h3 class="text-lg sm:text-xl font-extrabold text-slate-900 leading-snug mb-2">${escapeHtml(post.title)}</h3>
           <div class="flex items-center gap-3 text-xs text-slate-400 mb-4">
             <span class="font-semibold text-slate-600">${escapeHtml(post.author || '익명')}</span>
             <span>·</span>
-            <span class="tabular-nums">${escapeHtml(post.createdAt)}</span>
+            <span class="tabular-nums">${escapeHtml(formatDisplayDateTime(post.createdAt, true))}</span>
           </div>
-          <div class="rounded-2xl bg-slate-50/80 border border-slate-200/70 p-4 sm:p-5 text-sm text-slate-800 leading-relaxed whitespace-pre-line">
-            ${escapeHtml(post.content)}
-          </div>
+          <div class="rounded-2xl bg-slate-50/80 border border-slate-200/70 p-4 sm:p-5 text-sm text-slate-800 leading-relaxed whitespace-pre-line">${escapeHtml(post.content)}</div>
         </div>
-
-        <!-- 답변 / 댓글 스레드 -->
         <div class="space-y-3">
-          <h4 class="text-xs font-extrabold text-slate-500 uppercase tracking-wider">
-            답변 및 댓글 (${replies.length})
-          </h4>
-          ${repliesHtml}
+          <h4 class="text-xs font-extrabold text-slate-500 uppercase tracking-wider">답변 및 댓글 (${comments.length})</h4>
+          ${commentsHtml}
         </div>
-
-        <!-- 답변 / 댓글 작성 폼 -->
         ${actionAreaHtml}
       `;
-
       safeCreateIcons();
     }
 
-    function handleAdminReplySubmit(event) {
+    async function handleAdminReplySubmit(event) {
       event.preventDefault();
       if (!currentOpenQnaId || !isAdminUnlocked) return;
-
       const content = document.getElementById('qnaAdminReplyInput')?.value.trim();
-      const markAnswered = document.getElementById('qnaMarkAnsweredCheck')?.checked ?? true;
-
+      const submitBtn = event.target.querySelector('button[type="submit"]');
       if (!content) {
         showToast('공식 답변 내용을 입력해 주세요.', 'error');
         return;
       }
 
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === currentOpenQnaId);
-      if (!post) return;
-
-      if (!Array.isArray(post.replies)) post.replies = [];
-      post.replies.push({
-        id: `REP-${Date.now()}`,
-        author: '대구광역시달구벌종합복지관 담당자',
-        isAdmin: true,
-        content,
-        createdAt: formatNowTimestamp(),
-      });
-
-      if (markAnswered) {
-        post.status = '답변 완료';
+      try {
+        setButtonLoading(submitBtn, true, '답변 등록 중...');
+        const res = await callGasApi('qnaAddComment', {
+          payload: { id: currentOpenQnaId, adminPasscode, content },
+        });
+        if (currentQnaDetail) {
+          currentQnaDetail.comments = res.comments;
+          currentQnaDetail.status = res.status;
+        }
+        renderQnaDetailModal();
+        await renderQnaView();
+        showToast('복지관 공식 답변이 등록되었습니다.', 'success');
+      } catch (err) {
+        showToast(`답변 등록 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
-
-      saveQnaPosts(posts);
-      renderQnaView();
-      renderQnaDetailModal();
-      showToast('복지관 공식 답변이 등록되었습니다.', 'success');
     }
 
-    function handleUserCommentSubmit(event) {
+    async function handleUserCommentSubmit(event) {
       event.preventDefault();
       if (!currentOpenQnaId) return;
-
       const author = document.getElementById('qnaUserCommentAuthor')?.value.trim() || '익명';
       const content = document.getElementById('qnaUserCommentInput')?.value.trim();
-
+      const submitBtn = event.target.querySelector('button[type="submit"]');
       if (!content) {
         showToast('댓글 내용을 입력해 주세요.', 'error');
         return;
       }
 
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === currentOpenQnaId);
-      if (!post) return;
-
-      if (!Array.isArray(post.replies)) post.replies = [];
-      post.replies.push({
-        id: `REP-${Date.now()}`,
-        author,
-        isAdmin: false,
-        content,
-        createdAt: formatNowTimestamp(),
-      });
-
-      saveQnaPosts(posts);
-      renderQnaView();
-      renderQnaDetailModal();
-      showToast('댓글이 등록되었습니다.', 'success');
+      try {
+        setButtonLoading(submitBtn, true, '등록 중...');
+        const res = await callGasApi('qnaAddComment', {
+          payload: {
+            id: currentOpenQnaId,
+            password: currentQnaPassword,
+            adminPasscode: '',
+            author,
+            content,
+          },
+        });
+        if (currentQnaDetail) {
+          currentQnaDetail.comments = res.comments;
+          currentQnaDetail.status = res.status;
+        }
+        renderQnaDetailModal();
+        await renderQnaView();
+        showToast('댓글이 등록되었습니다.', 'success');
+      } catch (err) {
+        showToast(`댓글 등록 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
     }
 
     function toggleAdminDeleteQnaConfirm(state) {
@@ -3574,48 +3322,53 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       renderQnaDetailModal();
     }
 
-    function confirmAdminDeleteQna() {
+    async function confirmAdminDeleteQna(btn) {
       if (!currentOpenQnaId || !isAdminUnlocked) return;
-      const posts = loadQnaPosts().filter((p) => p.id !== currentOpenQnaId);
-      saveQnaPosts(posts);
-      closeQnaDetailModal();
-      renderQnaView();
-      showToast('문의 게시글이 삭제되었습니다.', 'info');
+      try {
+        setButtonLoading(btn, true, '삭제 중...');
+        await callGasApi('qnaDelete', {
+          payload: { id: currentOpenQnaId, adminPasscode },
+        });
+        closeQnaDetailModal();
+        await renderQnaView();
+        showToast('문의 게시글이 삭제되었습니다.', 'info');
+      } catch (err) {
+        showToast(`삭제 실패: ${err.message}`, 'error');
+        setButtonLoading(btn, false);
+      }
     }
 
     function toggleUserDeleteQnaPanel(forceState) {
       isUserQnaDeleteOpen = typeof forceState === 'boolean' ? forceState : !isUserQnaDeleteOpen;
       renderQnaDetailModal();
-      if (isUserQnaDeleteOpen) {
-        setTimeout(() => document.getElementById('qnaUserDeletePassword')?.focus(), 50);
-      }
+      if (isUserQnaDeleteOpen) setTimeout(() => document.getElementById('qnaUserDeletePassword')?.focus(), 50);
     }
 
-    function handleUserDeleteQna(event) {
+    async function handleUserDeleteQna(event) {
       event.preventDefault();
       if (!currentOpenQnaId) return;
-
       const entered = document.getElementById('qnaUserDeletePassword')?.value.trim();
-      const posts = loadQnaPosts();
-      const post = posts.find((p) => p.id === currentOpenQnaId);
-      if (!post) return;
+      const submitBtn = event.target.querySelector('button[type="submit"]');
 
-      if (entered === post.password || entered === ADMIN_PASSCODE) {
-        const nextPosts = posts.filter((p) => p.id !== currentOpenQnaId);
-        saveQnaPosts(nextPosts);
+      try {
+        setButtonLoading(submitBtn, true, '삭제 중...');
+        await callGasApi('qnaDelete', {
+          payload: { id: currentOpenQnaId, password: entered, adminPasscode: '' },
+        });
         closeQnaDetailModal();
-        renderQnaView();
+        await renderQnaView();
         showToast('게시글이 삭제되었습니다.', 'info');
-      } else {
-        showToast('비밀번호가 일치하지 않아 삭제할 수 없습니다.', 'error');
+      } catch (err) {
+        showToast(`삭제 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
     }
 
-    function updateAdminUnansweredBadge() {
+    function updateAdminUnansweredBadgeFromCache() {
       const badge = document.getElementById('admin-unanswered-badge');
       if (!badge) return;
-      const posts = loadQnaPosts();
-      const pendingCount = posts.filter((p) => p.status !== '답변 완료').length;
+      const pendingCount = qnaPostsCache.filter((p) => p.status !== '답변 완료').length;
       badge.textContent = `미답변 ${pendingCount}건`;
       badge.className =
         pendingCount > 0
@@ -3623,35 +3376,79 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           : 'px-2 py-0.5 rounded-full bg-white/20 text-white text-[11px] font-extrabold';
     }
 
+    async function refreshQnaBadgeSilently() {
+      try {
+        const res = await callGasApi('qnaList', { passcode: isAdminUnlocked ? adminPasscode : '' });
+        qnaPostsCache = Array.isArray(res.posts) ? res.posts : [];
+        updateAdminUnansweredBadgeFromCache();
+      } catch (err) {
+        console.warn('미답변 건수 갱신 생략:', err.message);
+      }
+    }
+
     /**
      * =====================================================================
-     * 9. VIEW 5: 관리자 대시보드 로직
+     * 9. VIEW 5: 관리자 대시보드 로직 (서버 비밀번호 검증 & 실시간 연동)
      * =====================================================================
      */
-    function handleAdminLogin(event) {
+    async function handleAdminLogin(event) {
       event.preventDefault();
-      const input = document.getElementById('adminPasscode').value.trim();
-      if (input === ADMIN_PASSCODE) {
+      const inputEl = document.getElementById('adminPasscode');
+      const entered = inputEl.value.trim();
+      const submitBtn = event.target.querySelector('button[type="submit"]');
+      if (!entered) {
+        showToast('관리자 비밀번호를 입력해 주세요.', 'warning');
+        return;
+      }
+
+      try {
+        setButtonLoading(submitBtn, true, '서버 인증 및 데이터 불러오는 중...');
+        const res = await callGasApi('adminGetApplicants', { passcode: entered });
         isAdminUnlocked = true;
-        document.getElementById('adminPasscode').value = '';
+        adminPasscode = entered;
+        adminApplicants = Array.isArray(res.applicants) ? res.applicants : [];
+        inputEl.value = '';
         document.getElementById('admin-lock-screen').classList.add('hidden');
         document.getElementById('admin-dashboard-content').classList.remove('hidden');
+        injectAdminRefreshButton();
         renderAdminDashboard();
-        showToast('관리자 대시보드에 로그인되었습니다.', 'success');
-      } else {
-        showToast('비밀번호가 일치하지 않습니다.', 'error');
+        refreshQnaBadgeSilently();
+        showToast(`로그인 완료: 총 ${adminApplicants.length}개 기관 접수 현황을 불러왔습니다.`, 'success');
+      } catch (err) {
+        showToast(err.message || '로그인에 실패했습니다.', 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
       }
     }
 
     function logoutAdmin() {
       isAdminUnlocked = false;
+      adminPasscode = '';
+      adminApplicants = [];
       document.getElementById('admin-dashboard-content').classList.add('hidden');
       document.getElementById('admin-lock-screen').classList.remove('hidden');
       showToast('관리자 화면이 잠겼습니다.', 'info');
     }
 
+    async function refreshAdminDashboard(showFeedback = false) {
+      if (!isAdminUnlocked || !adminPasscode) return;
+      const refreshBtn = document.getElementById('admin-refresh-btn');
+      try {
+        setButtonLoading(refreshBtn, true, '갱신 중...');
+        const res = await callGasApi('adminGetApplicants', { passcode: adminPasscode });
+        adminApplicants = Array.isArray(res.applicants) ? res.applicants : [];
+        renderAdminDashboard();
+        refreshQnaBadgeSilently();
+        if (showFeedback) showToast(`최신 접수 현황 ${adminApplicants.length}건을 불러왔습니다.`, 'success');
+      } catch (err) {
+        showToast(`현황 새로고침 실패: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(refreshBtn, false);
+      }
+    }
+
     function renderAdminDashboard() {
-      const list = loadApplicants();
+      const list = adminApplicants;
       const total = list.length;
       const selectedCount = list.filter((a) => a.status === '선정').length;
       const qualifiedCount = list.filter((a) => ['서류적격', '선정', '예비'].includes(a.status)).length;
@@ -3666,10 +3463,8 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       document.getElementById('kpi-no-it').textContent = `${noItPct}%`;
       document.getElementById('kpi-no-it-sub').textContent = `전산 전담인력 없음 ${noItCount}개소 / 전체 ${total}개소`;
 
-      // 미답변 Q&A 배지 동기화
-      updateAdminUnansweredBadge();
+      updateAdminUnansweredBadgeFromCache();
 
-      // 시설유형별 분포 및 40%(4개소) 상한 체크
       const barsContainer = document.getElementById('facility-distribution-bars');
       let anyCapExceeded = false;
 
@@ -3698,19 +3493,13 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         `;
       }).join('');
 
-      const capAlert = document.getElementById('type-cap-alert');
-      if (anyCapExceeded) {
-        capAlert.classList.remove('hidden');
-      } else {
-        capAlert.classList.add('hidden');
-      }
-
+      document.getElementById('type-cap-alert').classList.toggle('hidden', !anyCapExceeded);
       renderAdminTable();
       safeCreateIcons();
     }
 
     function renderAdminTable() {
-      const list = loadApplicants();
+      const list = adminApplicants;
       const search = (document.getElementById('adminSearchInput')?.value || '').trim().toLowerCase();
       const filterType = document.getElementById('adminFilterType')?.value || '';
       const filterStatus = document.getElementById('adminFilterStatus')?.value || '';
@@ -3718,9 +3507,9 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       const filtered = list.filter((item) => {
         const matchesSearch =
           !search ||
-          item.orgName.toLowerCase().includes(search) ||
-          item.applicantName.toLowerCase().includes(search) ||
-          item.id.toLowerCase().includes(search);
+          String(item.orgName || '').toLowerCase().includes(search) ||
+          String(item.applicantName || '').toLowerCase().includes(search) ||
+          String(item.id || '').toLowerCase().includes(search);
         const matchesType = !filterType || item.facilityType === filterType;
         const matchesStatus = !filterStatus || item.status === filterStatus;
         return matchesSearch && matchesType && matchesStatus;
@@ -3731,7 +3520,7 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         tbody.innerHTML = `
           <tr>
             <td colspan="7" class="py-10 text-center text-slate-400 text-sm">
-              조건에 해당하는 신청 기관이 없습니다.
+              ${list.length === 0 ? '아직 서버에 접수된 신청 기관이 없습니다.' : '조건에 해당하는 신청 기관이 없습니다.'}
             </td>
           </tr>
         `;
@@ -3739,18 +3528,14 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       }
 
       const statuses = ['접수완료', '서류적격', '선정', '예비', '미선정'];
-
       tbody.innerHTML = filtered
         .map((item) => {
-          const options = statuses
-            .map((s) => `<option value="${s}" ${item.status === s ? 'selected' : ''}>${s}</option>`)
-            .join('');
-
+          const options = statuses.map((s) => `<option value="${s}" ${item.status === s ? 'selected' : ''}>${s}</option>`).join('');
           return `
             <tr class="hover:bg-slate-50/80 transition">
               <td class="py-3.5 px-4 font-mono text-xs font-bold text-tealbrand whitespace-nowrap">
                 ${escapeHtml(item.id)}
-                <span class="block text-[10px] font-sans font-normal text-slate-400">${escapeHtml(item.submittedAt)}</span>
+                <span class="block text-[10px] font-sans font-normal text-slate-400">${escapeHtml(formatDisplayDateTime(item.submittedAt))}</span>
               </td>
               <td class="py-3.5 px-4">
                 <div class="font-bold text-navy">${escapeHtml(item.orgName)}</div>
@@ -3767,21 +3552,12 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
                 </span>
               </td>
               <td class="py-3.5 px-4">
-                <select
-                  onchange="updateApplicantStatus('${escapeHtml(item.id)}', this.value)"
-                  class="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold bg-white focus:outline-none focus:ring-2 focus:ring-tealbrand"
-                >
+                <select onchange="updateApplicantStatus('${escapeHtml(item.id)}', this.value)" class="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold bg-white focus:outline-none focus:ring-2 focus:ring-tealbrand">
                   ${options}
                 </select>
               </td>
               <td class="py-3.5 px-4 text-center">
-                <button
-                  type="button"
-                  onclick="openDetailModal('${escapeHtml(item.id)}')"
-                  class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-navy hover:text-white text-navy text-xs font-bold transition"
-                >
-                  상세보기
-                </button>
+                <button type="button" onclick="openDetailModal('${escapeHtml(item.id)}')" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-navy hover:text-white text-navy text-xs font-bold transition">상세보기</button>
               </td>
             </tr>
           `;
@@ -3789,26 +3565,43 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         .join('');
     }
 
-    function updateApplicantStatus(regId, newStatus) {
-      const list = loadApplicants();
-      const target = list.find((a) => a.id === regId);
+    async function updateApplicantStatus(regId, newStatus) {
+      const target = adminApplicants.find((a) => a.id === regId);
       if (!target) return;
 
-      target.status = newStatus;
-      saveApplicants(list);
-      renderAdminDashboard();
-      showToast(`${target.orgName}의 심사상태가 '${newStatus}'(으)로 변경되었습니다.`, 'success');
+      try {
+        await callGasApi('adminUpdateStatus', {
+          passcode: adminPasscode,
+          payload: { regId, status: newStatus },
+        });
+        target.status = newStatus;
+        renderAdminDashboard();
+        if (currentDetailAppId === regId) {
+          document.getElementById('detail-status-select').value = newStatus;
+        }
+        showToast(`${target.orgName}의 심사상태가 '${newStatus}'(으)로 서버에 저장되었습니다.`, 'success');
+      } catch (err) {
+        renderAdminDashboard();
+        if (currentDetailAppId === regId) {
+          document.getElementById('detail-status-select').value = target.status;
+        }
+        showToast(`상태 변경 실패: ${err.message}`, 'error');
+      }
     }
 
     function openDetailModal(regId) {
-      const list = loadApplicants();
-      const app = list.find((a) => a.id === regId);
+      const app = adminApplicants.find((a) => a.id === regId);
       if (!app) return;
 
       currentDetailAppId = regId;
-      document.getElementById('detail-reg-id').textContent = `${app.id} · ${app.submittedAt} 접수`;
+      document.getElementById('detail-reg-id').textContent = `${app.id} · ${formatDisplayDateTime(app.submittedAt)} 접수`;
       document.getElementById('detail-org-name').textContent = `${app.orgName} (${app.facilityType})`;
       document.getElementById('detail-status-select').value = app.status;
+
+      const safeFileUrl = safeHttpUrl(app.fileUrl);
+      const fileLinkHtml = safeFileUrl
+        ? `<a href="${escapeHtml(safeFileUrl)}" target="_blank" rel="noopener noreferrer" class="ml-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-tealbrand hover:bg-tealbrand-dark text-white text-[11px] font-bold transition">원본 파일 열기</a>`
+        : `<span class="ml-2 text-slate-400">(링크 없음)</span>`;
 
       document.getElementById('detail-modal-body').innerHTML = `
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200/80 text-xs">
@@ -3817,9 +3610,8 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
           <div><span class="text-slate-400">참여 실무자:</span> <strong class="text-navy">${escapeHtml(app.applicantName)} (${escapeHtml(app.applicantRole)})</strong></div>
           <div><span class="text-slate-400">연락처 / 이메일:</span> <strong class="text-navy">${escapeHtml(app.applicantPhone)} / ${escapeHtml(app.applicantEmail)}</strong></div>
           <div class="sm:col-span-2"><span class="text-slate-400">현재 활용 도구:</span> <strong class="text-navy">${escapeHtml((app.currentTools || []).join(', '))}</strong></div>
-          <div class="sm:col-span-2"><span class="text-slate-400">첨부 동의서:</span> <strong class="text-tealbrand">${escapeHtml(app.fileName)} (${escapeHtml(app.fileSize)})</strong></div>
+          <div class="sm:col-span-2 flex flex-wrap items-center gap-1"><span class="text-slate-400">첨부 동의서:</span> <strong class="text-tealbrand">${escapeHtml(app.fileName)} (${escapeHtml(app.fileSize)})</strong>${fileLinkHtml}</div>
         </div>
-
         <div class="space-y-4">
           <div>
             <h4 class="text-xs font-extrabold text-tealbrand mb-1">① 현재 기관에서 겪고 있는 가장 큰 행정·협업의 어려움</h4>
@@ -3853,60 +3645,27 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       currentDetailAppId = null;
     }
 
-    /**
-     * UTF-8 BOM 포함 CSV 내보내기 (MS Excel 한글 깨짐 방지)
-     */
     function exportApplicantsCSV() {
-      const list = loadApplicants();
+      const list = adminApplicants;
       if (list.length === 0) {
         showToast('내보낼 접수 데이터가 없습니다.', 'warning');
         return;
       }
 
       const headers = [
-        '접수번호',
-        '접수일시',
-        '심사상태',
-        '기관명',
-        '시설유형',
-        '소재지(구군)',
-        '상근직원수',
-        '전산전담인력',
-        '실무자성명',
-        '부서/직위',
-        '휴대전화',
-        '이메일',
-        '현재활용도구',
-        '1.행정협업어려움',
-        '2.개선자동화계획',
-        '3.기관내정착확산계획',
-        '동의서파일명',
+        '접수번호', '접수일시', '심사상태', '기관명', '시설유형', '소재지(구군)',
+        '상근직원수', '전산전담인력', '실무자성명', '부서/직위', '휴대전화', '이메일',
+        '현재활용도구', '1.행정협업어려움', '2.개선자동화계획', '3.기관내정착확산계획',
+        '동의서파일명', '파일크기', '드라이브파일링크',
       ];
 
-      const escapeCsv = (val) => {
-        const str = String(val ?? '').replace(/\r?\n/g, ' ');
-        return `"${str.replace(/"/g, '""')}"`;
-      };
-
+      const escapeCsv = (val) => `"${String(val ?? '').replace(/\r?\n/g, ' ').replace(/"/g, '""')}"`;
       const rows = list.map((a) =>
         [
-          a.id,
-          a.submittedAt,
-          a.status,
-          a.orgName,
-          a.facilityType,
-          a.district,
-          a.staffCount,
-          a.hasItStaff,
-          a.applicantName,
-          a.applicantRole,
-          a.applicantPhone,
-          a.applicantEmail,
-          (a.currentTools || []).join(' / '),
-          a.answerChallenge,
-          a.answerAutomation,
-          a.answerSpread,
-          a.fileName,
+          a.id, formatDisplayDateTime(a.submittedAt), a.status, a.orgName, a.facilityType, a.district,
+          a.staffCount, a.hasItStaff, a.applicantName, a.applicantRole, a.applicantPhone, a.applicantEmail,
+          (a.currentTools || []).join(' / '), a.answerChallenge, a.answerAutomation, a.answerSpread,
+          a.fileName, a.fileSize, a.fileUrl,
         ]
           .map(escapeCsv)
           .join(',')
@@ -3915,15 +3674,13 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
       const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows].join('\r\n');
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
-
       const link = document.createElement('a');
       link.href = url;
-      link.download = `2027_새로고침_참가신청현황_${new Date().toISOString().slice(0, 10)}.csv`;
+      link.download = `2027_새로고침_참가신청현황_${formatDisplayDateTime(new Date(), true)}.csv`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-
       showToast(`총 ${list.length}개 기관 신청 현황을 엑셀(CSV) 파일로 다운로드했습니다.`, 'success');
     }
 
@@ -3933,19 +3690,23 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
      * =====================================================================
      */
     window.addEventListener('DOMContentLoaded', () => {
-      loadApplicants();
-      loadQnaPosts();
       switchView('poster');
       switchCurriculumTab('basic');
       setupDragAndDrop();
-      updateAdminUnansweredBadge();
+      checkLegacyDraftBanner();
+      refreshQnaBadgeSilently();
 
       const form = document.getElementById('application-form');
-      if (form) {
-        form.addEventListener('submit', handleApplicationSubmit);
-      }
+      if (form) form.addEventListener('submit', handleApplicationSubmit);
 
-      // ESC 키로 열려 있는 모든 모달 닫기
+      ['orgName', 'district', 'applicantName', 'applicantRole', 'applicantPhone'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.addEventListener('input', syncConsentDocument);
+          el.addEventListener('change', syncConsentDocument);
+        }
+      });
+
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           closeConsentModal();
@@ -3955,7 +3716,6 @@ const CONSENT_HWP_FILENAME = '2027_새로고침_기관장_참여동의서.hwp';
         }
       });
 
-      // 모달 바깥 배경 클릭 시 닫기
       ['consent-modal', 'detail-modal', 'qna-password-modal', 'qna-detail-modal'].forEach((modalId) => {
         const el = document.getElementById(modalId);
         if (el) {
